@@ -15,6 +15,8 @@ import { ITEM_TYPES, PRIORITIES, addDays, cleanChecklist, cleanLabels, cleanLink
 
 const sid = (v) => String(v?._id || v);
 const isAdmin = (u) => u.role === 'admin';
+// An employee the admin made responsible for the interns. They make projects for interns and manage those cards, nothing more.
+export const isInternManager = (u) => u.role === 'employee' && u.internManager === true;
 const PRIORITY = PRIORITIES;
 // The clean* helpers throw plain errors for bad input; turn those into 400 responses.
 const clean = (fn) => { try { return fn(); } catch (e) { if (e.badInput) throw new HttpError(400, e.message); throw e; } };
@@ -63,6 +65,15 @@ async function loadProject(id, user) {
   if (!p) throw new HttpError(404, 'Project not found');
   if (!isMember(p, user)) throw new HttpError(403, 'You are not part of this project');
   return p;
+}
+
+// The team of a project run by an intern manager can only hold interns (the manager is the lead).
+async function internsOnly(ids, { strict = true } = {}) {
+  const list = [...new Set((ids || []).filter(Boolean).map(String))];
+  if (!list.length) return [];
+  const found = await User.find({ _id: { $in: list }, role: 'intern', isActive: true }).select('_id').lean();
+  if (strict && found.length !== list.length) throw new HttpError(400, 'An intern manager can add interns only');
+  return found.map((u) => String(u._id));
 }
 
 async function staffIds(ids) {
@@ -129,7 +140,14 @@ export const listProjects = asyncHandler(async (req, res) => {
 });
 
 export const createProject = asyncHandler(async (req, res) => {
-  const b = req.body || {};
+  const b = { ...(req.body || {}) };
+  if (!isAdmin(req.user)) {
+    // an intern manager: always the lead of what they make, no client and no budget, only interns in the team
+    b.client = undefined;
+    b.budget = 0;
+    b.lead = String(req.user._id);
+    b.members = await internsOnly(b.members);
+  }
   if (!b.name?.trim()) throw new HttpError(400, 'Project name is required');
   if (b.status && !PROJECT_STATUS.includes(b.status)) throw new HttpError(400, 'Invalid status');
   const startDate = dateOrNull(b.startDate, 'Start date');
@@ -170,7 +188,17 @@ export const getProject = asyncHandler(async (req, res) => {
 export const updateProject = asyncHandler(async (req, res) => {
   const p = await Project.findById(req.params.id);
   if (!p) throw new HttpError(404, 'Project not found');
-  const b = req.body || {};
+  const b = { ...(req.body || {}) };
+  if (!isAdmin(req.user)) {
+    if (!canManage(p, req.user)) throw new HttpError(403, 'Only the admin or the lead of this project can edit it');
+    for (const k of ['budget', 'client', 'lead', 'metrics', 'kind']) delete b[k]; // money, client and ownership stay with the admin
+    if (b.members !== undefined) {
+      // the manager chooses the interns; anyone else the admin put in the team stays
+      const interns = await internsOnly(b.members, { strict: false });
+      const others = await User.find({ _id: { $in: p.members || [] }, role: { $ne: 'intern' } }).select('_id').lean();
+      b.members = [...interns, ...others.map((u) => String(u._id))];
+    }
+  }
   const wasStatus = p.status;
   const wasTeam = new Set(teamOf(p));
   if (b.name !== undefined) { if (!String(b.name).trim()) throw new HttpError(400, 'Project name is required'); p.name = b.name.trim(); }
@@ -613,6 +641,36 @@ export const exportCards = asyncHandler(async (req, res) => {
   const csv = [head, ...rows].map((r) => r.map(csvEscape).join(',')).join('\r\n');
   res.set({ 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${p.code}-cards.csv"`, 'Cache-Control': 'private, no-store' });
   res.send('\ufeff' + csv);
+});
+
+// ===================== interns (admin and intern managers) =====================
+// Every active intern with how much is on their plate. Card details only from projects the person may see.
+export const internWorkload = asyncHandler(async (req, res) => {
+  const today = dateKey();
+  const interns = await User.find({ role: 'intern', isActive: true }).select('name code designation internship').sort({ name: 1 }).lean();
+  const ids = interns.map((i) => i._id);
+  const mine = await Project.find(isAdmin(req.user) ? {} : { lead: req.user._id }).select('name kind members status').lean();
+  const mineIds = new Set(mine.map((x) => sid(x._id)));
+  const [open, doneRows] = await Promise.all([
+    WorkItem.find({ assignee: { $in: ids }, status: { $ne: 'done' } }).select('assignee title status dueDate priority project').sort({ dueDate: 1 }).lean(),
+    WorkItem.aggregate([{ $match: { assignee: { $in: ids }, status: 'done', completedAt: { $gte: new Date(Date.now() - 7 * 86400000) } } }, { $group: { _id: '$assignee', n: { $sum: 1 } } }]),
+  ]);
+  const doneBy = new Map(doneRows.map((r) => [sid(r._id), r.n]));
+  const byProject = new Map(mine.map((x) => [sid(x._id), x]));
+  const rows = interns.map((u) => {
+    const key = sid(u._id);
+    const cards = open.filter((c) => sid(c.assignee) === key);
+    return {
+      _id: u._id, name: u.name, code: u.code, designation: u.designation,
+      internship: { startDate: u.internship?.startDate, endDate: u.internship?.endDate },
+      open: cards.length,
+      overdue: cards.filter((c) => c.dueDate && c.dueDate < today).length,
+      doneThisWeek: doneBy.get(key) || 0,
+      projects: mine.filter((x) => (x.members || []).some((m) => sid(m) === key) && x.status !== 'completed').map((x) => ({ _id: x._id, name: x.name, kind: x.kind || 'project' })),
+      cards: cards.filter((c) => mineIds.has(sid(c.project))).slice(0, 8).map((c) => ({ _id: c._id, title: c.title, status: c.status, dueDate: c.dueDate, priority: c.priority, overdue: !!(c.dueDate && c.dueDate < today), project: { _id: c.project, name: byProject.get(sid(c.project))?.name } })),
+    };
+  });
+  res.json({ interns: rows, projects: mine.filter((x) => x.status !== 'completed').map((x) => ({ _id: x._id, name: x.name, kind: x.kind || 'project', members: (x.members || []).map(sid) })) });
 });
 
 // ===================== activity feed =====================

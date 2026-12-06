@@ -20,6 +20,8 @@ const userSchema = new mongoose.Schema(
     // A real mailbox for notifications (the login email may be an ID like nz-std-0008@nexonez.com, which is not a mailbox).
     contactEmail: { type: String, lowercase: true, trim: true, match: /^[^\s@]+@[^\s@]+\.[^\s@]+$/ },
     emailNotifications: { type: Boolean, default: true },
+    // An employee who runs the interns in NexoneZ Flow: makes projects for interns and manages their cards (nothing else).
+    internManager: { type: Boolean, default: false },
     phone: { type: String, trim: true },
     cnic: { type: String, trim: true },
     password: { type: String, select: false },
@@ -74,6 +76,7 @@ userSchema.pre('validate', async function assignCode(next) {
   }
   // Every new person gets a login automatically: NZ-STD-0008 -> nz-std-0008@nexonez.com, starting password nz123.
   // An email typed in by the admin is kept; the person must choose their own password on first login.
+  if (this.role !== 'employee') this.internManager = false; // only employees can be intern managers
   if (this.isNew && !this.email) this.email = `${this.code.toLowerCase()}@${env.loginDomain}`;
   if (this.isNew && !this.password) {
     this.password = env.defaultPassword;

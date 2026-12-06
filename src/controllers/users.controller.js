@@ -1,3 +1,4 @@
+import { notifyUsers } from '../utils/push.js';
 import { audit } from '../utils/audit.js';
 import { User, ROLES } from '../models/User.js';
 import { Batch } from '../models/Batch.js';
@@ -14,7 +15,7 @@ import { HttpError, asyncHandler, escapeRegex, pick, randomPassword } from '../u
 import { env } from '../config/env.js';
 
 const EDITABLE = [
-  'name', 'email', 'contactEmail', 'phone', 'cnic', 'designation', 'department', 'joiningDate', 'shift',
+  'name', 'email', 'contactEmail', 'internManager', 'phone', 'cnic', 'designation', 'department', 'joiningDate', 'shift',
   'internship', 'batch', 'rollNo', 'admissionDate', 'guardianName', 'guardianPhone',
 ];
 
@@ -99,6 +100,7 @@ export const updateUser = asyncHandler(async (req, res) => {
   }
 
   await assertEmailFree(req.body.email, user._id);
+  const wasManagerBefore = user.internManager === true;
   Object.assign(user, pick(req.body, EDITABLE));
   if (typeof req.body.isActive === 'boolean') user.isActive = req.body.isActive;
   if (req.body.role && ROLES.includes(req.body.role) && !isSelf) user.role = req.body.role;
@@ -106,7 +108,12 @@ export const updateUser = asyncHandler(async (req, res) => {
   if (user.role !== 'student') user.batch = undefined;
 
   const wasRole = user.role; const wasActive = user.isActive;
+  const wasManager = wasManagerBefore;
   await user.save();
+  if (user.internManager !== wasManager) {
+    await audit(req, 'user.internManager', { entity: 'User', entityId: user._id, summary: `${user.name}: intern manager ${user.internManager ? 'on' : 'off'}` });
+    if (user.internManager) notifyUsers([user._id], { email: true, title: 'You can now manage interns', body: 'Open NexoneZ Flow to make projects for interns and assign them cards.', tag: 'intern-manager', urls: { staff: '/flow/interns' } });
+  }
   if (wasRole !== user.role || wasActive !== user.isActive) await audit(req, 'user.access', { entity: 'User', entityId: user._id, summary: `${user.name}: ${wasRole !== user.role ? `role ${wasRole} to ${user.role}` : ''}${wasActive !== user.isActive ? ` account ${user.isActive ? 'activated' : 'deactivated'}` : ''}`.trim(), details: { role: [wasRole, user.role], isActive: [wasActive, user.isActive] } });
   await user.populate('batch', 'name course');
   res.json({ user });

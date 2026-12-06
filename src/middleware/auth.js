@@ -35,6 +35,12 @@ export const requireRole = (...roles) => (req, _res, next) => {
 };
 
 export const adminOnly = requireRole('admin');
+// Admin, or an employee the admin made an intern manager (NexoneZ Flow only).
+export const flowCreator = (req, _res, next) => {
+  const u = req.user;
+  if (u.role === 'admin' || (u.role === 'employee' && u.internManager === true)) return next();
+  return next(new HttpError(403, 'Only the admin or an intern manager can do this'));
+};
 export const staffOnly = requireRole('employee', 'intern');
 // Everyone who can work in the Learn module (what they can touch is still limited to their own courses).
 export const teachRoles = requireRole('admin', 'employee', 'intern', 'teacher');
