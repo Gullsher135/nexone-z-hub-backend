@@ -63,11 +63,18 @@ export const create = asyncHandler(async (req, res) => {
   if (!String(b.title || '').trim()) throw new HttpError(400, 'Give the competition a title');
   const c = new Competition({ title: String(b.title).trim(), createdBy: req.user._id });
   applyFields(c, b);
-  const n = await nextSeq('competition');
-  c.code = `CMP-${String(n).padStart(3, '0')}`;
   const ids = await studentIds(b.studentIds);
   c.participants = ids.map((student) => ({ student }));
-  await c.save();
+  for (let attempt = 0; ; attempt++) {
+    const n = await nextSeq('competition');
+    c.code = `CMP-${String(n).padStart(3, '0')}`;
+    try {
+      await c.save();
+      break;
+    } catch (e) {
+      if (!(e.code === 11000 && e.keyPattern?.code) || attempt >= 8) throw e;
+    }
+  }
   if (ids.length) notifyUsers(ids, { email: true, title: `You are in a competition: ${c.title}`, body: c.date ? `On ${c.date}. Good luck!` : 'Good luck!', tag: `comp-${c._id}`, urls: MY_PAGE });
   audit(req, 'competition.create', { entity: 'Competition', entityId: c._id, summary: `Created ${c.code} ${c.title}` });
   res.status(201).json({ competition: c });

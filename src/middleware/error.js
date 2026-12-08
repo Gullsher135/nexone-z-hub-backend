@@ -16,7 +16,8 @@ export function errorHandler(err, _req, res, _next) {
   } else if (err.code === 11000) {
     status = 409;
     const field = Object.keys(err.keyPattern || {})[0] || 'field';
-    message = `A record with this ${field} already exists`;
+    const value = Object.values(err.keyValue || {})[0];
+    message = `A record with this ${field === '_id' ? 'id' : field} already exists${value !== undefined && value !== null ? ` (${String(value).slice(0, 60)})` : ''}`;
   }
 
   if (status >= 500) console.error(err);

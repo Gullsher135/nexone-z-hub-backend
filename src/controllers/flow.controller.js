@@ -159,14 +159,22 @@ export const createProject = asyncHandler(async (req, res) => {
   if (b.stage && !STAGES.includes(b.stage)) throw new HttpError(400, 'Invalid stage');
   const members = await staffIds([...(b.members || []), b.lead]);
   const info = KIND_INFO[kind];
-  const n = await nextSeq(info.counter);
   const extra = kind === 'project' ? {} : { stage: b.stage || 'idea', version: String(b.version || '').trim().slice(0, 20) || undefined, metrics: clean(() => cleanMetrics(b.metrics)) };
-  const p = await Project.create({
-    code: `${info.prefix}-${String(n).padStart(3, '0')}`, kind, ...extra,
-    name: b.name.trim(), description: b.description, client: kind === 'project' ? b.client || undefined : undefined, status: b.status || 'planning',
-    startDate, dueDate, budget: Math.max(0, Number(b.budget) || 0), lead: b.lead || undefined, members, createdBy: req.user._id,
-    milestones: b.starterMilestones ? starterMilestones(kind) : [],
-  });
+  let p;
+  for (let attempt = 0; !p; attempt++) {
+    const n = await nextSeq(info.counter);
+    try {
+      p = await Project.create({
+        code: `${info.prefix}-${String(n).padStart(3, '0')}`, kind, ...extra,
+        name: b.name.trim(), description: b.description, client: kind === 'project' ? b.client || undefined : undefined, status: b.status || 'planning',
+        startDate, dueDate, budget: Math.max(0, Number(b.budget) || 0), lead: b.lead || undefined, members, createdBy: req.user._id,
+        milestones: b.starterMilestones ? starterMilestones(kind) : [],
+      });
+    } catch (e) {
+      // that code belongs to an older project (the counter was behind): the next number is free
+      if (!(e.code === 11000 && e.keyPattern?.code) || attempt >= 8) throw e;
+    }
+  }
   notifyUsers(teamOf(p), { title: `You were added to a ${info.label.toLowerCase()}`, body: p.name, tag: `proj-${p._id}`, urls: flowUrls(p._id) }, { exclude: req.user._id });
   logActivity(p, req.user, `created this ${info.label.toLowerCase()}`);
   audit(req, 'flow.project.create', { entity: 'Project', entityId: p._id, summary: `Created ${info.label.toLowerCase()} ${p.code} ${p.name}` });
