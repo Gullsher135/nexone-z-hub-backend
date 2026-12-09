@@ -21,6 +21,7 @@ import * as push from '../controllers/push.controller.js';
 import * as flowDocs from '../controllers/flowDocs.controller.js';
 import * as notif from '../controllers/notifications.controller.js';
 import * as comp from '../controllers/competitions.controller.js';
+import * as dbcheck from '../controllers/dbcheck.controller.js';
 import * as cron from '../controllers/cron.controller.js';
 
 const router = Router();
@@ -52,6 +53,8 @@ router.post('/push/device/remove', protect, push.unregisterDevice);
 router.get('/push/devices', protect, notif.myDevices);
 router.delete('/push/devices/:id', protect, notif.removeDevice);
 router.get('/push/health', protect, requireRole('admin'), notif.health);
+router.get('/admin/db-check', protect, adminOnly, dbcheck.check);
+router.post('/admin/db-check/fix', protect, adminOnly, dbcheck.fix);
 router.patch('/auth/contact', protect, notif.setContact);
 router.get('/notifications', protect, notif.listMine);
 router.get('/notifications/unread', protect, notif.unreadCount);

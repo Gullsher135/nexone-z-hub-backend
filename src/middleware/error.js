@@ -17,7 +17,11 @@ export function errorHandler(err, _req, res, _next) {
     status = 409;
     const field = Object.keys(err.keyPattern || {})[0] || 'field';
     const value = Object.values(err.keyValue || {})[0];
-    message = `A record with this ${field === '_id' ? 'id' : field} already exists${value !== undefined && value !== null ? ` (${String(value).slice(0, 60)})` : ''}`;
+    // the database names the collection and index that clashed: showing it makes the cause easy to find
+    const where = /collection: (\S+) index: (\S+)/.exec(String(err.message || ''));
+    const detail = [where ? `${where[1].split('.').pop()}, index ${where[2]}` : '', value !== undefined && value !== null ? `value ${String(value).slice(0, 40)}` : value === null ? 'value empty' : ''].filter(Boolean).join(', ');
+    message = `A record with this ${field === '_id' ? 'id' : field} already exists${detail ? ` (${detail})` : ''}`;
+    console.error('Duplicate key:', err.message);
   }
 
   if (status >= 500) console.error(err);
