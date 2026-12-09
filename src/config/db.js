@@ -12,4 +12,11 @@ export async function connectDB() {
   } catch {
     /* index already gone, or collection does not exist yet */
   }
+  // Projects no longer have an `id` field. Its old unique index treats missing values as the same value and blocks every new project.
+  try {
+    await mongoose.connection.collection('projects').dropIndex('id_1');
+    console.log('Dropped old projects id index');
+  } catch {
+    /* index already gone, or collection does not exist yet */
+  }
 }
