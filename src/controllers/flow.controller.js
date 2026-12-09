@@ -172,7 +172,7 @@ export const createProject = asyncHandler(async (req, res) => {
       });
     } catch (e) {
       // that code belongs to an older project (the counter was behind): the next number is free
-      if (!(e.code === 11000 && e.keyPattern?.code) || attempt >= 8) throw e;
+      if (!(e.code === 11000 && e.keyPattern?.code)) throw e;
     }
   }
   notifyUsers(teamOf(p), { title: `You were added to a ${info.label.toLowerCase()}`, body: p.name, tag: `proj-${p._id}`, urls: flowUrls(p._id) }, { exclude: req.user._id });
