@@ -7,6 +7,8 @@ services:
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
+      - key: GEMINI_API_KEY
+        sync: false
       - key: NODE_ENV
         value: production
       - key: MONGODB_URI

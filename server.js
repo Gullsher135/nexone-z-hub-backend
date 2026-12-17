@@ -5,6 +5,7 @@ import { ensureAdmin } from './src/seed/ensureAdmin.js';
 import { migrateTeachers } from './src/seed/migrateTeachers.js';
 import { storageLabel } from './src/utils/storage.js';
 import { startReminderLoop } from './src/utils/reminders.js';
+import { startPlanReminderLoop } from './src/controllers/smart.controller.js';
 
 async function start() {
   assertEnv();
@@ -13,6 +14,7 @@ async function start() {
   await migrateTeachers().catch((e) => console.warn('Teacher migration skipped:', e.message));
   createApp().listen(env.port, () => console.log(`API listening on port ${env.port}. File storage: ${storageLabel()}`));
   startReminderLoop();
+  startPlanReminderLoop();
 }
 
 start().catch((err) => {

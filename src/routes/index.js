@@ -23,8 +23,17 @@ import * as notif from '../controllers/notifications.controller.js';
 import * as comp from '../controllers/competitions.controller.js';
 import * as dbcheck from '../controllers/dbcheck.controller.js';
 import * as cron from '../controllers/cron.controller.js';
+import * as coach from '../controllers/coach.controller.js';
+import * as ai from '../controllers/ai.controller.js';
+import * as extras from '../controllers/extras.controller.js';
+import * as assist from '../controllers/assist.controller.js';
+import * as smart from '../controllers/smart.controller.js';
 
 const router = Router();
+
+const aiLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false, message: { message: 'Too many AI requests. Please wait a few minutes.' } });
+const smartLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 100, standardHeaders: true, legacyHeaders: false, message: { message: 'Too many requests. Please wait a few minutes.' } });
+router.post('/ai/draft', aiLimiter, protect, teachRoles, ai.draft);
 
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -286,6 +295,32 @@ router.post('/flow/projects/:id/documents', protect, crewUser, express.raw({ typ
 router.get('/flow/documents/:docId/download', protect, crewUser, flowDocs.downloadDoc);
 router.patch('/flow/documents/:docId', protect, crewUser, flowDocs.updateDoc);
 router.delete('/flow/documents/:docId', protect, crewUser, flowDocs.deleteDoc);
+router.get('/coach', protect, teachRoles, coach.overview);
+router.post('/coach/:id/generate', protect, adminOnly, coach.generate);
+router.post('/coach/plans/:id/activities/:activity/announce', protect, adminOnly, coach.announce);
+router.get('/smart/plan', protect, smart.getPlan);
+router.post('/smart/plan', smartLimiter, protect, smart.savePlan);
+router.post('/smart/plan/step/:step', protect, smart.toggleStep);
+router.post('/smart/plan/schedule', smartLimiter, protect, smart.saveSchedule);
+router.post('/smart/help', smartLimiter, protect, smart.help);
+router.post('/smart/lesson/:course/:lesson', smartLimiter, protect, smart.lessonHelp);
+router.get('/smart/analysis', protect, adminOnly, smart.getAnalysis);
+router.post('/smart/analysis', smartLimiter, protect, adminOnly, smart.makeAnalysis);
+router.get('/smart/doubts', protect, extras.listDoubts);
+router.post('/smart/doubts', smartLimiter, protect, extras.addDoubt);
+router.post('/smart/doubts/:id', smartLimiter, protect, extras.answerDoubt);
+router.delete('/smart/doubts/:id', protect, extras.removeDoubt);
+router.get('/smart/watch', protect, teachRoles, extras.watch);
+router.get('/smart/templates', protect, teachRoles, extras.templates);
+router.post('/smart/templates', smartLimiter, protect, teachRoles, extras.saveTemplates);
+router.post('/smart/daily', smartLimiter, protect, staffOnly, extras.saveDaily);
+router.get('/smart/team', protect, adminOnly, extras.team);
+router.post('/smart/suggest', smartLimiter, protect, adminOnly, extras.suggest);
+router.post('/smart/plan/add', smartLimiter, protect, smart.addSteps);
+router.post('/smart/mark/:attempt/:question', smartLimiter, protect, teachRoles, assist.mark);
+router.post('/smart/why/:attempt/:question', smartLimiter, protect, assist.why);
+router.post('/smart/assist', smartLimiter, protect, assist.assist);
+router.get('/cron/coach', syncLimiter, coach.daily);
 router.get('/cron/reminders', syncLimiter, cron.reminders);
 router.get('/flow/share/:token', syncLimiter, flow.publicShare);
 router.post('/flow/share/:token/feedback', syncLimiter, flow.publicFeedback); // public: progress page for the client
