@@ -7,7 +7,10 @@ import { getSettings } from '../models/Setting.js';
 import { nextSeq } from '../models/Counter.js';
 import { HttpError, asyncHandler, escapeRegex } from '../utils/helpers.js';
 import { notifyUsers } from '../utils/push.js';
-import { DATE_RE, dateKey, datesBetween, monthRange, weekdayOfKey } from '../utils/time.js';
+import { DATE_RE, MONTH_RE, addDays, dateKey, datesBetween } from '../utils/time.js';
+import { withLock } from '../utils/mutex.js';
+import * as v from '../utils/validate.js';
+import { FIRST_PERIOD_MODES, computePayroll, periodFor, totals } from '../utils/payrollCalc.js';
 
 const sid = (v) => String(v?._id || v);
 const money = (n) => Math.round(Number(n) || 0);
@@ -63,57 +66,114 @@ async function ledger(studentId) {
 export const feeDetail = asyncHandler(async (req, res) => res.json(await ledger(req.params.studentId)));
 export const myFees = asyncHandler(async (req, res) => res.json(await ledger(req.user._id)));
 
+const MAX_MONEY = 100_000_000;
+const amountOf = (x, label) => Math.round(v.number(x === undefined || x === '' ? 0 : x, label, { min: 0, max: MAX_MONEY }));
+const sumPaid = async (studentId) => (await Payment.find({ student: studentId }).select('amount').lean()).reduce((a, p) => a + p.amount, 0);
+
+// The running total of payments is kept on the fee account and moved with one atomic step, so two payments that arrive
+// at the same moment cannot both pass the balance check. Accounts made before this was added get their total filled in first.
+async function ensurePaidTotal(accId, studentId) {
+  const acc = await FeeAccount.findById(accId).select('paidTotal').lean();
+  if (acc && acc.paidTotal === undefined) {
+    const total = await sumPaid(studentId);
+    await FeeAccount.updateOne({ _id: accId, paidTotal: { $exists: false } }, { $set: { paidTotal: total } });
+  }
+}
+
 export const setPlan = asyncHandler(async (req, res) => {
   const student = await User.findOne({ _id: req.params.studentId, role: 'student' });
   if (!student) throw new HttpError(404, 'Student not found');
-  const courseFee = money(req.body.courseFee);
-  const admissionFee = money(req.body.admissionFee);
-  const discount = money(req.body.discount);
+  const b = v.object(req.body || {}, 'Request');
+  const courseFee = amountOf(b.courseFee, 'Course fee');
+  const admissionFee = amountOf(b.admissionFee, 'Admission fee');
+  const discount = amountOf(b.discount, 'Discount');
   if (courseFee <= 0) throw new HttpError(400, 'Enter the course fee');
-  if (admissionFee < 0) throw new HttpError(400, 'Admission fee cannot be negative');
-  if (discount < 0 || discount > courseFee + admissionFee) throw new HttpError(400, 'Discount cannot be more than the fee');
-  const installments = (req.body.installments || []).map((i) => ({ label: i.label, dueDate: i.dueDate, amount: money(i.amount) }));
-  if (installments.some((i) => !DATE_RE.test(i.dueDate || '') || i.amount <= 0)) throw new HttpError(400, 'Every installment needs a due date and amount');
+  if (discount > courseFee + admissionFee) throw new HttpError(400, 'Discount cannot be more than the fee');
+  const installments = v.list(b.installments, 'Installments', { max: 60 }).map((i) => {
+    v.object(i, 'Each installment');
+    // due dates must be real days and within a sensible window (nobody is billed for the year 2099)
+    return { label: v.text(i.label, 'Installment label', { max: 60 }), dueDate: v.date(i.dueDate, 'Installment due date', { pastDays: 365 * 5, futureDays: 365 * 6 }), amount: amountOf(i.amount, 'Installment amount') };
+  });
+  if (installments.some((i) => i.amount <= 0)) throw new HttpError(400, 'Every installment needs a due date and amount');
   const total = admissionFee + courseFee - discount;
   // The schedule includes the advance as its first row, so it always adds up to the full total.
   if (installments.length && installments.reduce((s, i) => s + i.amount, 0) !== total) throw new HttpError(400, `Installments must add up to the total fee (Rs ${total})`);
+  const note = v.text(b.note, 'Note', { max: 500 });
 
   // Advance received at admission: only when the plan is first created. It is saved as a real payment with a receipt.
-  const hadPlan = await FeeAccount.exists({ student: student._id });
-  const advance = money(req.body.advance?.amount);
-  const advDate = req.body.advance?.date || dateKey();
-  if (!hadPlan && advance > 0) {
-    if (advance > total) throw new HttpError(400, 'Advance cannot be more than the total fee');
-    if (!DATE_RE.test(advDate)) throw new HttpError(400, 'Advance date must be YYYY-MM-DD');
-  }
-  const acc = await FeeAccount.findOneAndUpdate({ student: student._id }, { courseFee, admissionFee, discount, installments, note: req.body.note }, { upsert: true, new: true, setDefaultsOnInsert: true });
-  let payment = null;
-  if (!hadPlan && advance > 0) {
-    const n = await nextSeq('receipt');
-    const method = METHODS.includes(req.body.advance?.method) ? req.body.advance.method : 'cash';
-    payment = await Payment.create({ receiptNo: `RCPT-${String(n).padStart(5, '0')}`, student: student._id, amount: advance, date: advDate, method, reference: req.body.advance?.reference, note: 'Advance', receivedBy: req.user._id });
-  }
-  await audit(req, 'fee.plan', { entity: 'FeeAccount', entityId: acc._id, summary: `Fee plan saved for ${student.name}: total Rs ${total}${payment ? `, advance Rs ${payment.amount}` : ''}`, details: { courseFee, admissionFee, discount, total, installments: installments.length, advance: payment ? payment.amount : 0 } });
-  notifyUsers([student._id], { email: true, title: hadPlan ? 'Your fee plan was updated' : 'Your fee plan is ready', body: `Total Rs ${total}${payment ? ` · advance Rs ${payment.amount} received` : ''}`, tag: `plan-${student._id}`, urls: { student: '/learn/fees' } });
-  res.json({ account: acc, payment });
+  const advIn = b.advance === undefined || b.advance === null ? {} : v.object(b.advance, 'Advance');
+  const advance = amountOf(advIn.amount, 'Advance');
+  const advDate = advIn.date ? v.date(advIn.date, 'Advance date', { pastDays: 365 * 3, futureDays: 0 }) : dateKey();
+  if (advance > total) throw new HttpError(400, 'Advance cannot be more than the total fee');
+  const method = METHODS.includes(advIn.method) ? advIn.method : 'cash';
+
+  return withLock(`fees:${student._id}`, async () => {
+    const existing = await FeeAccount.findOne({ student: student._id });
+    if (existing) {
+      await ensurePaidTotal(existing._id, student._id);
+      const paid = await sumPaid(student._id);
+      if (total < paid) throw new HttpError(409, `Rs ${paid} has already been received from this student, so the total fee cannot be less than that. Remove a payment first if it was a mistake.`);
+    }
+    // One atomic step decides who creates the plan, so saving it several times at once makes only one advance receipt.
+    const r = await FeeAccount.findOneAndUpdate(
+      { student: student._id },
+      { $set: { courseFee, admissionFee, discount, installments, note }, $setOnInsert: { student: student._id, paidTotal: advance } },
+      { upsert: true, new: true, setDefaultsOnInsert: true, includeResultMetadata: true }
+    ).catch(async (e) => {
+      if (e.code !== 11000) throw e;
+      return FeeAccount.findOneAndUpdate({ student: student._id }, { $set: { courseFee, admissionFee, discount, installments, note } }, { new: true, includeResultMetadata: true });
+    });
+    const acc = r.value;
+    const created = !r.lastErrorObject?.updatedExisting;
+    let payment = null;
+    if (created && advance > 0) {
+      try {
+        const n = await nextSeq('receipt');
+        payment = await Payment.create({ receiptNo: `RCPT-${String(n).padStart(5, '0')}`, student: student._id, amount: advance, date: advDate, method, reference: v.text(advIn.reference, 'Reference', { max: 80 }), note: 'Advance', receivedBy: req.user._id });
+      } catch (e) {
+        await FeeAccount.updateOne({ _id: acc._id }, { $inc: { paidTotal: -advance } });
+        throw e;
+      }
+    }
+    await audit(req, 'fee.plan', { entity: 'FeeAccount', entityId: acc._id, summary: `Fee plan saved for ${student.name}: total Rs ${total}${payment ? `, advance Rs ${payment.amount}` : ''}`, details: { courseFee, admissionFee, discount, total, installments: installments.length, advance: payment ? payment.amount : 0 } });
+    notifyUsers([student._id], { email: true, title: created ? 'Your fee plan is ready' : 'Your fee plan was updated', body: `Total Rs ${total}${payment ? ` · advance Rs ${payment.amount} received` : ''}`, tag: `plan-${student._id}`, urls: { student: '/learn/fees' } });
+    return res.json({ account: acc, payment });
+  });
 });
 
 export const addPayment = asyncHandler(async (req, res) => {
   const student = await User.findOne({ _id: req.params.studentId, role: 'student' });
   if (!student) throw new HttpError(404, 'Student not found');
+  const b = v.object(req.body || {}, 'Request');
+  const amount = Math.round(v.number(b.amount, 'Amount', { min: 1, max: MAX_MONEY }));
+  const date = b.date ? v.date(b.date, 'Date', { pastDays: 365 * 3, futureDays: 0 }) : dateKey(); // a receipt cannot be dated in the future
+  const method = METHODS.includes(b.method) ? b.method : 'cash';
+  const reference = v.text(b.reference, 'Reference', { max: 80 });
+  const note = v.text(b.note, 'Note', { max: 300 });
+
   const acc = await FeeAccount.findOne({ student: student._id });
   if (!acc) throw new HttpError(400, 'Set the fee plan for this student first');
-  const amount = money(req.body.amount);
-  const date = req.body.date || dateKey();
-  if (amount <= 0) throw new HttpError(400, 'Enter the amount received');
-  if (!DATE_RE.test(date)) throw new HttpError(400, 'Date must be YYYY-MM-DD');
-  const method = METHODS.includes(req.body.method) ? req.body.method : 'cash';
-  const paid = (await Payment.find({ student: student._id }).select('amount').lean()).reduce((s, p) => s + p.amount, 0);
-  const balance = (acc.admissionFee || 0) + acc.courseFee - (acc.discount || 0) - paid;
-  if (amount > balance) throw new HttpError(400, `Only Rs ${balance} is outstanding for this student`);
-  const n = await nextSeq('receipt');
-  const p = await Payment.create({ receiptNo: `RCPT-${String(n).padStart(5, '0')}`, student: student._id, amount, date, method, reference: req.body.reference, note: req.body.note, receivedBy: req.user._id });
-  await audit(req, 'payment.add', { entity: 'Payment', entityId: p._id, summary: `Rs ${amount} received from ${student.name} (${p.receiptNo})`, details: { student: student._id, amount, method, date, reference: req.body.reference } });
+  await ensurePaidTotal(acc._id, student._id);
+  const total = (acc.admissionFee || 0) + acc.courseFee - (acc.discount || 0);
+  // Adds the amount only if it still fits inside the fee: this single database step is what keeps two payments at once honest.
+  const reserved = await FeeAccount.findOneAndUpdate(
+    { _id: acc._id, $expr: { $lte: [{ $add: [{ $ifNull: ['$paidTotal', 0] }, amount] }, total] } },
+    { $inc: { paidTotal: amount } },
+    { new: true }
+  );
+  if (!reserved) {
+    const fresh = await FeeAccount.findById(acc._id).select('paidTotal').lean();
+    throw new HttpError(400, `Only Rs ${Math.max(0, total - (fresh?.paidTotal || 0))} is outstanding for this student`);
+  }
+  let p;
+  try {
+    const n = await nextSeq('receipt');
+    p = await Payment.create({ receiptNo: `RCPT-${String(n).padStart(5, '0')}`, student: student._id, amount, date, method, reference, note, receivedBy: req.user._id });
+  } catch (e) {
+    await FeeAccount.updateOne({ _id: acc._id }, { $inc: { paidTotal: -amount } }); // the receipt was not made: give the amount back
+    throw e;
+  }
+  await audit(req, 'payment.add', { entity: 'Payment', entityId: p._id, summary: `Rs ${amount} received from ${student.name} (${p.receiptNo})`, details: { student: student._id, amount, method, date, reference } });
   notifyUsers([student._id], { email: true, title: `Payment received: Rs ${amount}`, body: `Receipt ${p.receiptNo}. Thank you.`, tag: `pay-${p._id}`, urls: { student: '/learn/fees' } });
   res.status(201).json({ payment: p });
 });
@@ -122,7 +182,8 @@ export const voidPayment = asyncHandler(async (req, res) => {
   const p = await Payment.findById(req.params.id);
   if (!p) throw new HttpError(404, 'Payment not found');
   await audit(req, 'payment.void', { entity: 'Payment', entityId: p._id, summary: `Payment ${p.receiptNo} of Rs ${p.amount} was removed`, details: { student: p.student, amount: p.amount, method: p.method, date: p.date, receiptNo: p.receiptNo } });
-  await p.deleteOne();
+  const gone = await Payment.findOneAndDelete({ _id: p._id });
+  if (gone) await FeeAccount.updateOne({ student: p.student, paidTotal: { $exists: true } }, { $inc: { paidTotal: -p.amount } });
   res.json({ message: 'Payment removed' });
 });
 
@@ -138,93 +199,139 @@ export const receipt = asyncHandler(async (req, res) => {
 
 // ===================== salaries and payroll =====================
 export const salaryList = asyncHandler(async (_req, res) => {
-  const staff = await User.find({ role: { $in: STAFF_ROLES }, isActive: true }).select('name code role designation').sort({ name: 1 }).lean();
+  const staff = await User.find({ role: { $in: STAFF_ROLES }, isActive: true }).select('name code role designation joiningDate').sort({ name: 1 }).lean();
   const profiles = await SalaryProfile.find({ user: { $in: staff.map((s) => s._id) } }).lean();
   const m = new Map(profiles.map((p) => [sid(p.user), p]));
-  res.json({ items: staff.map((s) => ({ ...s, profile: m.get(sid(s._id)) || null })) });
+  const settings = await getSettings();
+  res.json({ items: staff.map((s) => ({ ...s, profile: m.get(sid(s._id)) || null })), rules: payrollRules(settings) });
+});
+
+const payrollRules = (settings) => ({ cycleDay: settings.payroll?.cycleDay || 1, firstPeriod: settings.payroll?.firstPeriod || 'prorate' });
+
+export const getPayrollRules = asyncHandler(async (_req, res) => res.json({ rules: payrollRules(await getSettings()) }));
+
+// How salary periods work: from which day of the month a period starts, and what someone who joins mid-period gets first.
+export const setPayrollRules = asyncHandler(async (req, res) => {
+  const b = v.object(req.body || {}, 'Request');
+  const s = await getSettings();
+  const before = payrollRules(s);
+  const cycleDay = b.cycleDay === undefined ? before.cycleDay : v.number(b.cycleDay, 'Cycle day', { min: 1, max: 28, int: true });
+  const firstPeriod = b.firstPeriod === undefined ? before.firstPeriod : b.firstPeriod;
+  if (!FIRST_PERIOD_MODES.includes(firstPeriod)) throw new HttpError(400, 'First period must be prorate, full or skip');
+  // Changing the cycle while there are payslips would make old and new periods overlap.
+  if (cycleDay !== before.cycleDay && (await Payslip.exists({}))) {
+    throw new HttpError(409, 'Payslips already exist, so the period start day can no longer be changed. (It is set once, at the start.)');
+  }
+  s.payroll = { cycleDay, firstPeriod };
+  await s.save();
+  await audit(req, 'payroll.rules', { entity: 'Setting', entityId: s._id, summary: `Payroll rules: period starts on day ${cycleDay}, first period ${firstPeriod}`, details: { before, after: { cycleDay, firstPeriod } } });
+  res.json({ rules: payrollRules(s) });
 });
 
 export const setSalary = asyncHandler(async (req, res) => {
   const u = await User.findOne({ _id: req.params.userId, role: { $in: STAFF_ROLES } });
   if (!u) throw new HttpError(404, 'Employee not found');
-  const base = money(req.body.base);
+  const b = v.object(req.body || {}, 'Request');
+  const base = Math.round(v.number(b.base, 'Monthly salary', { min: 0, max: MAX_MONEY }));
   if (base <= 0) throw new HttpError(400, 'Enter the monthly salary');
-  const allowances = (req.body.allowances || []).filter((a) => a.label?.trim() && money(a.amount) > 0).map((a) => ({ label: a.label.trim(), amount: money(a.amount) }));
+  const allowances = v.list(b.allowances, 'Allowances', { max: 30 })
+    .map((a) => { v.object(a, 'Each allowance'); return { label: v.text(a.label, 'Allowance label', { max: 60 }), amount: money(a.amount) }; })
+    .filter((a) => a.label && a.amount > 0);
+  const salaryFrom = b.salaryFrom ? v.date(b.salaryFrom, 'Salary start date', { pastDays: 365 * 10, futureDays: 365 * 2 }) : undefined;
   const before = await SalaryProfile.findOne({ user: u._id }).lean();
-  const p = await SalaryProfile.findOneAndUpdate({ user: u._id }, { base, allowances }, { upsert: true, new: true, setDefaultsOnInsert: true });
-  await audit(req, 'salary.set', { entity: 'SalaryProfile', entityId: p._id, summary: `Salary of ${u.name} set to Rs ${base}${before ? ` (was Rs ${before.base})` : ''}`, details: { user: u._id, before: before ? { base: before.base, allowances: before.allowances } : null, after: { base, allowances } } });
+  const update = salaryFrom ? { $set: { base, allowances, salaryFrom } } : { $set: { base, allowances }, $unset: { salaryFrom: '' } };
+  const p = await SalaryProfile.findOneAndUpdate({ user: u._id }, update, { upsert: true, new: true, setDefaultsOnInsert: true });
+  await audit(req, 'salary.set', { entity: 'SalaryProfile', entityId: p._id, summary: `Salary of ${u.name} set to Rs ${base}${before ? ` (was Rs ${before.base})` : ''}`, details: { user: u._id, before: before ? { base: before.base, allowances: before.allowances, salaryFrom: before.salaryFrom } : null, after: { base, allowances, salaryFrom } } });
   res.json({ profile: p });
 });
 
-const totals = (s) => {
-  const allow = (s.allowances || []).reduce((a, x) => a + x.amount, 0);
-  const plus = (s.items || []).filter((i) => i.amount > 0).reduce((a, x) => a + x.amount, 0);
-  const minus = (s.items || []).filter((i) => i.amount < 0).reduce((a, x) => a - x.amount, 0);
-  s.gross = s.base + allow + plus;
-  s.deductions = (s.absentDeduction || 0) + minus;
-  s.net = Math.max(0, s.gross - s.deductions);
-};
-
-async function compute(user, profile, month, settings) {
-  const { from, to } = monthRange(month);
-  const today = dateKey();
-  const hol = new Set(settings.holidays.map((h) => h.date));
-  const off = new Set(settings.weekendDays);
-  const working = datesBetween(from, to).filter((d) => !hol.has(d) && !off.has(weekdayOfKey(d)));
-  const start = user.joiningDate && user.joiningDate > from ? user.joiningDate : from;
-  const counted = working.filter((d) => d >= start && d <= today);
+// Where a person was present, late or on approved leave inside the period.
+async function coveredDays(user, period) {
   const [att, leaves] = await Promise.all([
-    Attendance.find({ user: user._id, date: { $gte: from, $lte: to }, status: { $in: ['present', 'late', 'leave'] } }).select('date').lean(),
-    Leave.find({ user: user._id, status: 'approved', fromDate: { $lte: to }, toDate: { $gte: from } }).lean(),
+    Attendance.find({ user: user._id, date: { $gte: period.from, $lte: period.to }, status: { $in: ['present', 'late', 'leave'] } }).select('date').lean(),
+    Leave.find({ user: user._id, status: 'approved', fromDate: { $lte: period.to }, toDate: { $gte: period.from } }).lean(),
   ]);
   const covered = new Set(att.map((a) => a.date));
-  leaves.forEach((l) => datesBetween(l.fromDate < from ? from : l.fromDate, l.toDate > to ? to : l.toDate).forEach((d) => covered.add(d)));
-  const absent = counted.filter((d) => !covered.has(d)).length;
-  const perDay = working.length ? profile.base / working.length : 0;
-  return { base: profile.base, allowances: profile.allowances.map((a) => ({ label: a.label, amount: a.amount })), workingDays: working.length, paidDays: counted.length - absent, absentDays: absent, perDay: Math.round(perDay), absentDeduction: Math.round(perDay * absent) };
+  leaves.forEach((l) => datesBetween(l.fromDate < period.from ? period.from : l.fromDate, l.toDate > period.to ? period.to : l.toDate).forEach((d) => covered.add(d)));
+  return covered;
+}
+
+// Works out one person's slip. Returns { skipped } when nothing is due, or the numbers.
+async function compute(user, profile, month, settings) {
+  const period = periodFor(month, settings.payroll?.cycleDay);
+  const covered = await coveredDays(user, period);
+  const out = computePayroll({ user, profile, month, settings, covered, today: dateKey() });
+  if (out.skipped) return out;
+  return { ...out, periodFrom: out.period.from, periodTo: out.period.to };
 }
 
 // Exported so the money maths can be tested on its own.
 export { summarize, compute, totals };
 
+const checkMonth = (month, settings) => {
+  if (!MONTH_RE.test(month)) throw new HttpError(400, 'Choose a real month (YYYY-MM)');
+  if (month < '2020-01') throw new HttpError(400, 'That month is too far in the past');
+  if (periodFor(month, settings.payroll?.cycleDay).from > dateKey()) throw new HttpError(400, 'You cannot run payroll for a future period');
+};
+
 export const generatePayroll = asyncHandler(async (req, res) => {
-  const month = String(req.body?.month || '');
-  if (!/^\d{4}-\d{2}$/.test(month)) throw new HttpError(400, 'Choose a month');
-  if (month > dateKey().slice(0, 7)) throw new HttpError(400, 'You cannot run payroll for a future month');
+  const month = typeof req.body?.month === 'string' ? req.body.month : '';
   const settings = await getSettings();
-  const profiles = await SalaryProfile.find().populate('user').lean();
-  let created = 0;
-  let updated = 0;
-  for (const p of profiles) {
-    if (!p.user || !p.user.isActive || !STAFF_ROLES.includes(p.user.role)) continue;
-    const base = await compute(p.user, p, month, settings);
-    const existing = await Payslip.findOne({ user: p.user._id, month });
-    if (existing?.status === 'paid') continue;
-    const slip = existing || new Payslip({ user: p.user._id, month, items: [] });
-    Object.assign(slip, base);
-    totals(slip);
-    await slip.save();
-    existing ? updated++ : created++;
-  }
-  if (!profiles.length) throw new HttpError(400, 'Set salaries for employees first');
-  await audit(req, 'payroll.generate', { entity: 'Payslip', summary: `Payroll for ${month}: ${created} created, ${updated} updated`, details: { month, created, updated } });
-  res.json({ created, updated });
+  checkMonth(month, settings);
+  return withLock(`payroll:${month}`, async () => {
+    const profiles = await SalaryProfile.find().populate('user').lean();
+    if (!profiles.length) throw new HttpError(400, 'Set salaries for employees first');
+    let created = 0;
+    let updated = 0;
+    const skipped = [];
+    for (const p of profiles) {
+      if (!p.user || !p.user.isActive || !STAFF_ROLES.includes(p.user.role)) continue;
+      const base = await compute(p.user, p, month, settings);
+      const existing = await Payslip.findOne({ user: p.user._id, month });
+      if (base.skipped) {
+        // Nothing is due (not started yet, already left, or first part-period skipped). A draft made earlier by mistake is removed.
+        if (existing?.status === 'draft') await existing.deleteOne();
+        if (!existing || existing.status === 'draft') skipped.push({ name: p.user.name, reason: base.skipped });
+        continue;
+      }
+      if (existing?.status === 'paid') continue;
+      const slip = existing || new Payslip({ user: p.user._id, month, items: [] });
+      Object.assign(slip, base);
+      totals(slip);
+      try {
+        await slip.save();
+      } catch (e) {
+        if (e.code !== 11000) throw e;
+        continue; // another request made it a moment ago
+      }
+      existing ? updated++ : created++;
+    }
+    await audit(req, 'payroll.generate', { entity: 'Payslip', summary: `Payroll for ${month}: ${created} created, ${updated} updated${skipped.length ? `, ${skipped.length} not due` : ''}`, details: { month, created, updated, skipped } });
+    return res.json({ created, updated, skipped });
+  });
 });
 
 export const payrollList = asyncHandler(async (req, res) => {
+  const settings = await getSettings();
   const month = req.query.month || dateKey().slice(0, 7);
-  const items = await Payslip.find({ month }).populate('user', 'name code role designation').sort({ createdAt: 1 }).lean();
-  res.json({ month, items, totalNet: items.reduce((s, i) => s + i.net, 0), paidNet: items.filter((i) => i.status === 'paid').reduce((s, i) => s + i.net, 0) });
+  if (!MONTH_RE.test(month)) throw new HttpError(400, 'Choose a real month (YYYY-MM)');
+  const items = await Payslip.find({ month }).populate('user', 'name code role designation joiningDate').sort({ createdAt: 1 }).lean();
+  const period = periodFor(month, settings.payroll?.cycleDay);
+  res.json({ month, period, rules: payrollRules(settings), items, totalNet: items.reduce((s, i) => s + i.net, 0), paidNet: items.filter((i) => i.status === 'paid').reduce((s, i) => s + i.net, 0) });
 });
 
 export const updatePayslip = asyncHandler(async (req, res) => {
   const slip = await Payslip.findById(req.params.id);
   if (!slip) throw new HttpError(404, 'Payslip not found');
   if (slip.status === 'paid') throw new HttpError(409, 'This payslip is already paid and cannot be changed');
-  const items = (req.body.items || []).filter((i) => i.label?.trim() && money(i.amount) !== 0).map((i) => ({ label: i.label.trim(), amount: money(i.amount) }));
+  const b = v.object(req.body || {}, 'Request');
+  const items = v.list(b.items, 'Payslip lines', { max: 40 })
+    .map((i) => { v.object(i, 'Each payslip line'); return { label: v.text(i.label, 'Line label', { max: 80 }), amount: Math.round(v.number(i.amount === '' || i.amount === undefined ? 0 : i.amount, 'Line amount', { min: -MAX_MONEY, max: MAX_MONEY })) }; })
+    .filter((i) => i.label && i.amount !== 0);
+  const note = b.note === undefined ? undefined : v.text(b.note, 'Note', { max: 300 }) ?? '';
   const before = { net: slip.net, items: slip.items.map((i) => ({ label: i.label, amount: i.amount })) };
   slip.items = items;
-  if (req.body.note !== undefined) slip.note = req.body.note;
+  if (note !== undefined) slip.note = note;
   totals(slip);
   await slip.save();
   await audit(req, 'payslip.edit', { entity: 'Payslip', entityId: slip._id, summary: `Payslip ${slip.month} edited: net Rs ${before.net} to Rs ${slip.net}`, details: { user: slip.user, before, after: { net: slip.net, items } } });
@@ -232,13 +339,13 @@ export const updatePayslip = asyncHandler(async (req, res) => {
 });
 
 export const payPayslip = asyncHandler(async (req, res) => {
-  const slip = await Payslip.findById(req.params.id);
-  if (!slip) throw new HttpError(404, 'Payslip not found');
-  if (slip.status === 'paid') throw new HttpError(409, 'Already paid');
-  slip.status = 'paid';
-  slip.paidAt = new Date();
-  slip.method = METHODS.includes(req.body?.method) ? req.body.method : 'bank';
-  await slip.save();
+  const method = METHODS.includes(req.body?.method) ? req.body.method : 'bank';
+  // Only one request can move a slip from draft to paid.
+  const slip = await Payslip.findOneAndUpdate({ _id: req.params.id, status: 'draft' }, { $set: { status: 'paid', paidAt: new Date(), method } }, { new: true });
+  if (!slip) {
+    if (!(await Payslip.exists({ _id: req.params.id }))) throw new HttpError(404, 'Payslip not found');
+    throw new HttpError(409, 'Already paid');
+  }
   await audit(req, 'payslip.pay', { entity: 'Payslip', entityId: slip._id, summary: `Payslip ${slip.month} marked paid: Rs ${slip.net} by ${slip.method}`, details: { user: slip.user, net: slip.net, method: slip.method } });
   notifyUsers([slip.user], { email: true, title: `Salary paid for ${slip.month}`, body: `Rs ${slip.net} by ${slip.method}`, tag: `slip-${slip._id}`, urls: { staff: '/payslips' } });
   res.json({ payslip: slip });
@@ -249,7 +356,7 @@ export const deletePayslip = asyncHandler(async (req, res) => {
   if (!slip) throw new HttpError(404, 'Payslip not found');
   if (slip.status === 'paid') throw new HttpError(409, 'A paid payslip cannot be deleted');
   await audit(req, 'payslip.delete', { entity: 'Payslip', entityId: slip._id, summary: `Payslip ${slip.month} deleted (Rs ${slip.net})`, details: { user: slip.user, net: slip.net } });
-  await slip.deleteOne();
+  await Payslip.deleteOne({ _id: slip._id, status: 'draft' });
   res.json({ message: 'Deleted' });
 });
 

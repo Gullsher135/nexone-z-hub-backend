@@ -11,6 +11,7 @@ import { notifyAdmins } from '../utils/push.js';
 import { notifyUsers } from '../utils/push.js';
 import { KIND_INFO, PROJECT_KINDS, STAGES, cleanMetrics, cleanRelease, starterMilestones } from '../utils/flowKinds.js';
 import { DATE_RE, dateKey } from '../utils/time.js';
+import * as val from '../utils/validate.js';
 import { ITEM_TYPES, PRIORITIES, addDays, cleanChecklist, cleanLabels, cleanLinks, projectHealth, publicShareView } from '../utils/flowCalc.js';
 
 const sid = (v) => String(v?._id || v);
@@ -91,14 +92,16 @@ export const listClients = asyncHandler(async (_req, res) => {
 });
 export const createClient = asyncHandler(async (req, res) => {
   const b = pick(req.body || {}, ['name', 'company', 'email', 'phone', 'notes']);
-  if (!b.name?.trim()) throw new HttpError(400, 'Client name is required');
+  b.name = val.text(b.name, 'Client name', { required: true, max: 120 });
+  for (const k of ['company', 'email', 'phone', 'notes']) if (b[k] !== undefined) b[k] = val.text(b[k], k, { max: 1000 }) ?? '';
   res.status(201).json({ client: await Client.create(b) });
 });
 export const updateClient = asyncHandler(async (req, res) => {
   const c = await Client.findById(req.params.id);
   if (!c) throw new HttpError(404, 'Client not found');
   const b = pick(req.body || {}, ['name', 'company', 'email', 'phone', 'notes']);
-  if (b.name !== undefined && !String(b.name).trim()) throw new HttpError(400, 'Client name is required');
+  if (b.name !== undefined) b.name = val.text(b.name, 'Client name', { required: true, max: 120 });
+  for (const k of ['company', 'email', 'phone', 'notes']) if (b[k] !== undefined) b[k] = val.text(b[k], k, { max: 1000 }) ?? '';
   Object.assign(c, b);
   await c.save();
   res.json({ client: c });
@@ -148,7 +151,7 @@ export const createProject = asyncHandler(async (req, res) => {
     b.lead = String(req.user._id);
     b.members = await internsOnly(b.members);
   }
-  if (!b.name?.trim()) throw new HttpError(400, 'Project name is required');
+  b.name = val.text(b.name, 'Project name', { required: true, max: 120 });
   if (b.status && !PROJECT_STATUS.includes(b.status)) throw new HttpError(400, 'Invalid status');
   const startDate = dateOrNull(b.startDate, 'Start date');
   const dueDate = dateOrNull(b.dueDate, 'Due date');
@@ -209,7 +212,7 @@ export const updateProject = asyncHandler(async (req, res) => {
   }
   const wasStatus = p.status;
   const wasTeam = new Set(teamOf(p));
-  if (b.name !== undefined) { if (!String(b.name).trim()) throw new HttpError(400, 'Project name is required'); p.name = b.name.trim(); }
+  if (b.name !== undefined) p.name = val.text(b.name, 'Project name', { required: true, max: 120 });
   if (b.description !== undefined) p.description = b.description;
   if (b.kind !== undefined) { if (!PROJECT_KINDS.includes(b.kind)) throw new HttpError(400, 'Choose Project, Product or SaaS'); p.kind = b.kind; }
   if (b.stage !== undefined) { if (b.stage && !STAGES.includes(b.stage)) throw new HttpError(400, 'Invalid stage'); p.stage = b.stage || undefined; }
@@ -270,7 +273,7 @@ async function assertNoLoop(projectId, selfId, blockers) {
 // `current` is the card as it is now (for partial updates), so dates can be compared against each other.
 async function itemInput(b, project, partial, current = null) {
   const out = {};
-  if (!partial || b.title !== undefined) { if (!String(b.title || '').trim()) throw new HttpError(400, 'Title is required'); out.title = b.title.trim(); }
+  if (!partial || b.title !== undefined) out.title = val.text(b.title, 'Title', { required: true, max: 200 });
   if (b.description !== undefined) out.description = b.description;
   if (b.priority !== undefined) { if (!PRIORITY.includes(b.priority)) throw new HttpError(400, 'Invalid priority'); out.priority = b.priority; }
   if (b.type !== undefined) { if (!ITEM_TYPES.includes(b.type)) throw new HttpError(400, 'Invalid card type'); out.type = b.type; }
@@ -545,7 +548,7 @@ async function projectToManage(req) {
 
 function milestoneInput(b, partial) {
   const out = {};
-  if (!partial || b.name !== undefined) { if (!String(b.name || '').trim()) throw new HttpError(400, 'Milestone name is required'); out.name = b.name.trim().slice(0, 100); }
+  if (!partial || b.name !== undefined) out.name = val.text(b.name, 'Milestone name', { required: true, max: 100 });
   if (b.description !== undefined) out.description = String(b.description || '').slice(0, 500);
   if (b.dueDate !== undefined) out.dueDate = dateOrNull(b.dueDate, 'Due date') || undefined;
   return out;

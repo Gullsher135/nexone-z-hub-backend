@@ -7,10 +7,11 @@ import { HttpError, asyncHandler, clientIp } from '../utils/helpers.js';
 import { distanceMeters } from '../utils/geo.js';
 import { currentQrToken, verifyQrToken } from '../utils/qr.js';
 import {
-  DATE_RE, MONTH_RE, TIME_RE, currentMonth, dateFromKey, dateKey, timeKey,
+  DATE_RE, MONTH_RE, TIME_RE, addDays, currentMonth, dateFromKey, dateKey, timeKey,
 } from '../utils/time.js';
 import { calcAttendance, employedOn, holidayOn, isOffDay } from '../utils/attendanceCalc.js';
 import { userMonthRows } from '../utils/reports.js';
+import * as v from '../utils/validate.js';
 
 // The saved list, plus the address last reported by the office screen when that option is on.
 const allowedIpRules = (settings) => [
@@ -190,9 +191,12 @@ export const board = asyncHandler(async (req, res) => {
 
 // Admin: create or correct a day's record.
 export const manualEntry = asyncHandler(async (req, res) => {
-  const { user: userId, date, checkIn: inT, checkOut: outT, status, note } = req.body || {};
+  const { user: userId, date, checkIn: inT, checkOut: outT, status } = req.body || {};
   if (!DATE_RE.test(date || '')) throw new HttpError(400, 'A valid date is required');
-  if (!note || !String(note).trim()) throw new HttpError(400, 'Please give a reason for this manual entry');
+  const note = v.text(req.body?.note, 'The reason', { required: true, max: 300 });
+  if (typeof userId !== 'string') throw new HttpError(400, 'Choose an employee or intern');
+  if ((inT !== undefined && inT !== '' && typeof inT !== 'string') || (outT !== undefined && outT !== '' && typeof outT !== 'string')) throw new HttpError(400, 'Times must be HH:mm');
+  if (date < addDays(dateKey(), -400)) throw new HttpError(400, 'That date is too far in the past');
   if (date > dateKey()) throw new HttpError(400, 'You cannot record attendance for a future date');
 
   const user = await User.findById(userId);
@@ -219,7 +223,7 @@ export const manualEntry = asyncHandler(async (req, res) => {
   } else {
     throw new HttpError(400, 'Provide an entry time, or mark the day as absent / leave');
   }
-  record.note = String(note).trim();
+  record.note = note;
   record.editedBy = req.user._id;
   await record.save();
   await audit(req, 'attendance.manual', { entity: 'Attendance', entityId: record._id, summary: `${user.name}: attendance for ${date} ${before ? 'changed' : 'added'} by hand`, details: { user: user._id, date, reason: record.note, before, after: { checkIn: record.checkIn, checkOut: record.checkOut, status: record.status } } });

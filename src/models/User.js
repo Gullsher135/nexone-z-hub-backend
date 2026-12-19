@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
 import { DATE_RE, TIME_RE } from '../utils/time.js';
+import { EMAIL_RE } from '../utils/validate.js';
 import { nextSeq } from './Counter.js';
 import { env } from '../config/env.js';
 
@@ -16,7 +17,7 @@ const userSchema = new mongoose.Schema(
     code: { type: String, unique: true, index: true },
     name: { type: String, required: true, trim: true },
     role: { type: String, enum: ROLES, required: true, index: true },
-    email: { type: String, lowercase: true, trim: true },
+    email: { type: String, lowercase: true, trim: true, match: EMAIL_RE },
     // A real mailbox for notifications (the login email may be an ID like nz-std-0008@nexonez.com, which is not a mailbox).
     contactEmail: { type: String, lowercase: true, trim: true, match: /^[^\s@]+@[^\s@]+\.[^\s@]+$/ },
     emailNotifications: { type: Boolean, default: true },
@@ -26,6 +27,8 @@ const userSchema = new mongoose.Schema(
     cnic: { type: String, trim: true },
     password: { type: String, select: false },
     mustChangePassword: { type: Boolean, default: false },
+    // Raised on every password change or reset: login tokens made before that stop working at once.
+    tokenVersion: { type: Number, default: 0 },
     isActive: { type: Boolean, default: true, index: true },
 
     // An employee or intern who also teaches keeps their own login and gets the teacher portal on top.
@@ -88,6 +91,7 @@ userSchema.pre('validate', async function assignCode(next) {
 userSchema.pre('save', async function hashPassword(next) {
   if (this.isModified('password') && this.password) {
     this.password = await bcrypt.hash(this.password, 10);
+    if (!this.isNew) this.tokenVersion = (this.tokenVersion || 0) + 1;
   }
   next();
 });
@@ -99,6 +103,7 @@ userSchema.methods.comparePassword = function comparePassword(plain) {
 userSchema.set('toJSON', {
   transform: (_doc, ret) => {
     delete ret.password;
+    delete ret.tokenVersion;
     delete ret.__v;
     return ret;
   },

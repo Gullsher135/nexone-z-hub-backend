@@ -5,7 +5,16 @@ import { HttpError, asyncHandler } from '../utils/helpers.js';
 import { internExpired } from '../utils/attendanceCalc.js';
 
 export const signToken = (user) =>
-  jwt.sign({ id: user._id, role: user.role }, env.jwtSecret, { expiresIn: env.jwtExpiresIn });
+  jwt.sign({ id: user._id, role: user.role, tv: user.tokenVersion || 0 }, env.jwtSecret, { expiresIn: env.jwtExpiresIn });
+
+// Someone still on the temporary password may only change it. These few read-only calls stay open so the screen can load.
+const OPEN_BEFORE_PASSWORD_CHANGE = [
+  ['GET', '/auth/me'], ['POST', '/auth/change-password'], ['GET', '/notifications/unread'], ['GET', '/settings'], ['GET', '/push/key'],
+];
+const mayUseNow = (req) => {
+  const path = req.originalUrl.split('?')[0].replace(/^\/api/, '').replace(/\/+$/, '');
+  return OPEN_BEFORE_PASSWORD_CHANGE.some(([m, p]) => m === req.method && p === path);
+};
 
 export const protect = asyncHandler(async (req, _res, next) => {
   const header = req.headers.authorization || '';
@@ -21,7 +30,13 @@ export const protect = asyncHandler(async (req, _res, next) => {
 
   const user = await User.findById(payload.id);
   if (!user || !user.isActive) throw new HttpError(401, 'Account is inactive');
+  if ((payload.tv || 0) !== (user.tokenVersion || 0)) throw new HttpError(401, 'Your password was changed. Please log in again.');
   if (internExpired(user)) throw new HttpError(403, 'Your internship period has ended');
+  if (user.mustChangePassword && !mayUseNow(req)) {
+    const err = new HttpError(403, 'Please choose your own password first (Account page).');
+    err.code = 'PASSWORD_CHANGE_REQUIRED';
+    throw err;
+  }
 
   req.user = user;
   next();

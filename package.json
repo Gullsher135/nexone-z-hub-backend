@@ -11,7 +11,8 @@
     "seed:demo": "node src/seed/seed.js --demo",
     "backfill:logins": "node src/seed/backfillLogins.js",
     "vapid": "web-push generate-vapid-keys",
-    "test": "node --test"
+    "test": "node --test",
+    "fuzz": "node tests/fuzz.mjs"
   },
   "engines": {
     "node": ">=18"

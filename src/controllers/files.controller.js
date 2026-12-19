@@ -16,9 +16,9 @@ const cleanMime = (m) => (/^[\w.+-]+\/[\w.+-]+$/.test(String(m || '')) ? String(
 export const uploadFile = asyncHandler(async (req, res) => {
   const course = String(req.query.course || '');
   if (!mongoose.isValidObjectId(course)) throw new HttpError(400, 'Course is required');
-  const kind = req.query.kind === 'assignment' ? 'assignment' : 'submission';
+  const kind = ['assignment', 'lesson'].includes(req.query.kind) ? req.query.kind : 'submission';
   const { manage } = await courseAccess(req, course);
-  if (kind === 'assignment' && !manage) throw new HttpError(403, 'Only teachers attach files to an assignment');
+  if (kind !== 'submission' && !manage) throw new HttpError(403, 'Only teachers attach files to an assignment or a class note');
   if (kind === 'submission' && req.user.role !== 'student') throw new HttpError(403, 'Only students upload their work');
 
   const buf = req.body;

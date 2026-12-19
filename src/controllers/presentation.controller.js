@@ -110,7 +110,7 @@ export const listPresentations = asyncHandler(async (req, res) => {
 
 export const createPresentation = asyncHandler(async (req, res) => {
   const { course } = await courseAccess(req);
-  if (!req.body?.title?.trim()) throw new HttpError(400, 'Title is required');
+  if (typeof req.body?.title !== 'string' || !req.body.title.trim()) throw new HttpError(400, 'Title is required');
   const p = await Presentation.create({ ...presentationFields(req.body), rubric: cleanRubric(req.body.rubric), batches: await cleanBatches(course, req.body.batches), course: course._id, createdBy: req.user._id });
   res.status(201).json({ presentation: p });
 });

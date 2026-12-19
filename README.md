@@ -105,7 +105,8 @@ attendance, marks and grades, and account access, with before and after values. 
 - Interns are blocked automatically after their internship end date.
 - A person with attendance history is deactivated by default (history stays intact). The admin can still choose a permanent delete, which also removes that person's attendance and leave records (`DELETE /users/:id?force=true`).
 - One check-in and one check-out per day; the admin can correct anything via manual entry (a reason is required).
-- Login is rate limited (30 attempts / 15 min / IP).
+- Login is rate limited: 30 attempts / 15 min per visitor address, and 8 wrong passwords / 15 min per account (so changing address does not help a guesser).
+- A person on the temporary password (`nz123`) can only open the Account page until they choose their own password. The server enforces this, not just the screen. Changing or resetting a password logs out every other device.
 
 ## NexoneZ Pay (fees and payroll)
 Endpoints under `/api/pay/*`: fee plans and installments, payments with numbered receipts (`RCPT-00001`), salary profiles, monthly payroll (generated from attendance, absent days deducted), payslips (paid ones are locked). No new environment variables. Redeploy backend and frontend.
@@ -115,3 +116,18 @@ Endpoints under `/api/flow/*`: clients, projects (client, lead, team, deadline, 
 
 ## Letters and certificates (Crew)
 Endpoints under `/api/docs/*`: internship certificates (only after the internship end date), experience letters (projects pulled from Flow), warning/notice letters (acknowledged by the employee), revoke, and public QR verification at `/api/docs/verify/:code` (warnings are never public). Course certificates use the same QR design. No new environment variables.
+
+
+## Payroll periods (Pay)
+`Salaries` page, "Payroll rules": the period starts on the 1st (calendar month, default) or on any day 2 to 28, and the admin chooses what someone who joins mid-period gets for that first period: only the working days since joining (`prorate`, default), the full month (`full`), or nothing until the next period (`skip`). Example: joins 14 Nov, salary is paid for 14 to 30 Nov on 1 Dec, and every payslip from December is a full month. A person can also have a "salary starts on" date later than the joining date. Nobody gets a payslip for a period before they joined or after an internship ended. The start day can only be set before the first payslip exists. Endpoints: `GET/PUT /api/pay/payroll-rules`.
+
+## Physical classes: class notes and AI quizzes (Learn)
+No video needed. A lesson of type **Class note** has the class date, a short "what was taught" text and up to 8 files (PDF slides, photos of the whiteboard, code). Students download them from the course page. In the quiz form, "Make a quiz from my class notes" sends the note text and any attached PDF or photo (up to 3 files, 4 MB each) to Google Gemini and returns draft questions (`POST /api/lms/courses/:id/ai-quiz`). Nothing is saved until the teacher checks the questions and saves the quiz. Needs `GEMINI_API_KEY`; counts against the same daily AI allowance as the other AI tools.
+
+## Security notes
+- Never put the real `.env` in a zip or in git. Use `.env.example` as the template.
+- The visitor address from `cf-connecting-ip` / `true-client-ip` is trusted only on Render (`RENDER=true` is set there automatically) or when `TRUST_EDGE_HEADERS=true`. Set `TRUST_EDGE_HEADERS=false` to turn it off.
+- Races (two requests at once) are closed with database-level guards for money, and with a per-key lock for leaves and quiz attempts. The lock works while the API runs as one process, which is how Render runs it.
+
+## Tests
+`npm test` runs the unit tests. For the end-to-end tests start any MongoDB and run `TEST_MONGODB_URI=mongodb://127.0.0.1:27017 npm test`. `node tests/fuzz.mjs` (same variable) sends malformed input to every route and lists any 500.

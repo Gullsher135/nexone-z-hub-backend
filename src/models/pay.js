@@ -11,6 +11,7 @@ const feeAccountSchema = new Schema(
     courseFee: { type: Number, required: true, min: 0 },
     admissionFee: { type: Number, default: 0, min: 0 }, // one-time fee on top of the course fee (old plans keep 0)
     discount: { type: Number, default: 0, min: 0 },
+    paidTotal: { type: Number, min: 0 }, // running total of all payments: updated in one step with each payment so two payments at once cannot both pass the balance check
     installments: [{ label: { type: String, trim: true, maxlength: 60 }, dueDate: { type: String, match: DATE_RE, required: true }, amount: { type: Number, required: true, min: 1 } }],
     note: { type: String, trim: true, maxlength: 500 },
   },
@@ -37,6 +38,7 @@ const salaryProfileSchema = new Schema(
     user: ref('User', { required: true, unique: true }),
     base: { type: Number, required: true, min: 0 },
     allowances: [{ label: { type: String, trim: true, maxlength: 60 }, amount: { type: Number, min: 0 } }],
+    salaryFrom: { type: String, match: DATE_RE }, // optional: salary starts on this date even if the person joined earlier (for example after a probation)
   },
   { timestamps: true }
 );
@@ -52,6 +54,11 @@ const payslipSchema = new Schema(
     absentDays: Number,
     perDay: Number,
     absentDeduction: Number,
+    periodFrom: String, // the days this slip covers (YYYY-MM-DD)
+    periodTo: String,
+    notEmployedDays: Number, // working days of the period before the person started (or after the internship ended)
+    notEmployedDeduction: Number,
+    firstPeriod: { type: Boolean, default: false }, // the person's first (part) period
     items: [{ label: { type: String, trim: true, maxlength: 80 }, amount: Number }], // manual lines: bonus positive, deduction negative
     gross: Number,
     deductions: Number,

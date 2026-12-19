@@ -13,7 +13,7 @@ export const publicKey = asyncHandler(async (_req, res) => {
 // The browser's subscription is tied to whoever is logged in on it right now.
 export const subscribe = asyncHandler(async (req, res) => {
   const { endpoint, keys } = req.body?.subscription || {};
-  if (!endpoint || !keys?.p256dh || !keys?.auth) throw new HttpError(400, 'Invalid subscription');
+  if (typeof endpoint !== 'string' || !/^https:\/\//.test(endpoint) || endpoint.length > 1000 || typeof keys?.p256dh !== 'string' || typeof keys?.auth !== 'string') throw new HttpError(400, 'Invalid subscription');
   const ua = String(req.headers['user-agent'] || '').slice(0, 300);
   await PushSubscription.findOneAndUpdate(
     { endpoint },
@@ -25,6 +25,7 @@ export const subscribe = asyncHandler(async (req, res) => {
 
 export const unsubscribe = asyncHandler(async (req, res) => {
   const { endpoint } = req.body || {};
+  if (endpoint !== undefined && typeof endpoint !== 'string') throw new HttpError(400, 'Invalid endpoint');
   if (endpoint) await PushSubscription.deleteOne({ endpoint, user: req.user._id });
   else await PushSubscription.deleteMany({ user: req.user._id });
   res.json({ message: 'Notifications are off' });

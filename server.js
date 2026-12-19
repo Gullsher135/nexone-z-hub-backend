@@ -5,6 +5,8 @@ import { ensureAdmin } from './src/seed/ensureAdmin.js';
 import { migrateTeachers } from './src/seed/migrateTeachers.js';
 import { storageLabel } from './src/utils/storage.js';
 import { startReminderLoop } from './src/utils/reminders.js';
+import { startBriefingLoop } from './src/controllers/people.controller.js';
+import { startHomeworkLoop } from './src/controllers/more.controller.js';
 import { startPlanReminderLoop } from './src/controllers/smart.controller.js';
 
 async function start() {
@@ -15,6 +17,8 @@ async function start() {
   createApp().listen(env.port, () => console.log(`API listening on port ${env.port}. File storage: ${storageLabel()}`));
   startReminderLoop();
   startPlanReminderLoop();
+  startHomeworkLoop();
+  startBriefingLoop();
 }
 
 start().catch((err) => {

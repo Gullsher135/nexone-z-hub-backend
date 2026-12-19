@@ -3,6 +3,7 @@ import { getSettings } from '../models/Setting.js';
 import { HttpError, asyncHandler, clientIp } from '../utils/helpers.js';
 import { DATE_RE } from '../utils/time.js';
 import { isPrivateIp, normalizeIpRule, resolveMapLink } from '../utils/maps.js';
+import * as v from '../utils/validate.js';
 
 const publicView = (s) => ({
   organization: s.organization,
@@ -19,9 +20,9 @@ export const getSettingsHandler = asyncHandler(async (req, res) => {
 
 export const updateSettings = asyncHandler(async (req, res) => {
   const s = await getSettings();
-  const b = req.body || {};
+  const b = v.object(req.body || {}, 'Request');
 
-  if (b.organization !== undefined) s.organization = String(b.organization).trim() || 'NexoneZ';
+  if (b.organization !== undefined) s.organization = v.text(b.organization, 'Organisation name', { max: 80 }) || 'NexoneZ';
   if (b.weekendDays !== undefined) {
     if (!Array.isArray(b.weekendDays) || b.weekendDays.some((d) => !Number.isInteger(d) || d < 0 || d > 6)) {
       throw new HttpError(400, 'weekendDays must be numbers 0-6');
@@ -29,6 +30,7 @@ export const updateSettings = asyncHandler(async (req, res) => {
     s.weekendDays = [...new Set(b.weekendDays)];
   }
   if (b.leaveQuota !== undefined) {
+    v.object(b.leaveQuota, 'Leave quota');
     for (const k of ['casual', 'sick']) {
       if (b.leaveQuota[k] === undefined) continue;
       const n = Number(b.leaveQuota[k]);
@@ -37,17 +39,20 @@ export const updateSettings = asyncHandler(async (req, res) => {
     }
   }
   if (b.holidays !== undefined) {
-    if (!Array.isArray(b.holidays) || b.holidays.some((h) => !DATE_RE.test(h?.date || ''))) {
-      throw new HttpError(400, 'Each holiday needs a date (YYYY-MM-DD)');
+    if (!Array.isArray(b.holidays) || b.holidays.length > 400 || b.holidays.some((h) => h === null || typeof h !== 'object' || !DATE_RE.test(h.date || ''))) {
+      throw new HttpError(400, 'Each holiday needs a real date (YYYY-MM-DD)');
     }
-    s.holidays = b.holidays.map((h) => ({ date: h.date, name: h.name || 'Holiday' }));
+    const seen = new Set();
+    s.holidays = b.holidays
+      .map((h) => ({ date: v.date(h.date, 'Holiday date', { pastDays: 365 * 10, futureDays: 365 * 5 }), name: v.text(h.name, 'Holiday name', { max: 80 }) || 'Holiday' }))
+      .filter((h) => !seen.has(h.date) && seen.add(h.date));
   }
   if (b.office !== undefined) {
-    const o = b.office;
-    if (o.lat !== undefined && o.lat !== null && o.lat !== '') s.office.lat = Number(o.lat);
-    if (o.lng !== undefined && o.lng !== null && o.lng !== '') s.office.lng = Number(o.lng);
-    if (o.name !== undefined) s.office.name = o.name;
-    if (o.radiusMeters !== undefined) s.office.radiusMeters = Math.max(20, Number(o.radiusMeters) || 150);
+    const o = v.object(b.office, 'Office');
+    if (o.lat !== undefined && o.lat !== null && o.lat !== '') s.office.lat = v.number(o.lat, 'Latitude', { min: -90, max: 90 });
+    if (o.lng !== undefined && o.lng !== null && o.lng !== '') s.office.lng = v.number(o.lng, 'Longitude', { min: -180, max: 180 });
+    if (o.name !== undefined) s.office.name = v.text(o.name, 'Office name', { max: 80 }) || 'NexoneZ Office';
+    if (o.radiusMeters !== undefined) s.office.radiusMeters = Math.min(5000, Math.max(20, Number(o.radiusMeters) || 150));
     if (o.enforceGeofence !== undefined) s.office.enforceGeofence = !!o.enforceGeofence;
     if (s.office.enforceGeofence && (s.office.lat == null || s.office.lng == null)) {
       throw new HttpError(400, 'Set the office latitude and longitude before enabling the location check');

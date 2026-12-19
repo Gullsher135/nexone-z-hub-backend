@@ -11,14 +11,29 @@ import { computeProgress, progressKey, visibleFor } from '../utils/progress.js';
 import { nextSeq } from '../models/Counter.js';
 import { HttpError, asyncHandler, pick, randomPassword } from '../utils/helpers.js';
 import { dateKey, DATE_RE } from '../utils/time.js';
+import { withLock } from '../utils/mutex.js';
+import * as v from '../utils/validate.js';
+import { cleanPassword } from '../utils/passwords.js';
 
 const isAdmin = (u) => u.role === 'admin';
 const isStudent = (u) => u.role === 'student';
 const sid = (v) => String(v?._id || v);
 
+const LESSON_TYPES = ['video', 'reading', 'link', 'file', 'class'];
 const lessonIds = (course) => course.sections.flatMap((s) => s.lessons.map((l) => sid(l._id)));
 const percent = (done, total) => (total ? Math.round((done / total) * 100) : 0);
 const COURSE_FIELDS = ['title', 'category', 'level', 'summary', 'description', 'color', 'durationWeeks', 'autoCertificate'];
+function checkCourseFields(d) {
+  if (d.title !== undefined) d.title = v.text(d.title, 'Course title', { required: true, max: 160 });
+  if (d.category !== undefined) d.category = v.text(d.category, 'Category', { max: 60 }) ?? '';
+  if (d.summary !== undefined) d.summary = v.text(d.summary, 'Summary', { max: 240 }) ?? '';
+  if (d.description !== undefined) d.description = v.text(d.description, 'Description', { max: 8000 }) ?? '';
+  if (d.level !== undefined && !['beginner', 'intermediate', 'advanced'].includes(d.level)) throw new HttpError(400, 'Level must be beginner, intermediate or advanced');
+  if (d.color !== undefined) d.color = v.number(d.color, 'Colour', { min: 0, max: 5, int: true });
+  if (d.durationWeeks !== undefined && d.durationWeeks !== null && d.durationWeeks !== '') d.durationWeeks = v.number(d.durationWeeks, 'Duration', { min: 0, max: 200 }); else delete d.durationWeeks;
+  if (d.autoCertificate !== undefined) d.autoCertificate = d.autoCertificate === true;
+  return d;
+}
 
 // Who can be a course instructor: a teacher-only login, or an employee/intern who was given teacher access.
 const TEACHER_FILTER = { isActive: true, $or: [{ role: 'teacher' }, { role: { $in: STAFF_ROLES }, isTeacher: true }] };
@@ -146,9 +161,10 @@ export const listCourses = asyncHandler(async (req, res) => {
 });
 
 export const createCourse = asyncHandler(async (req, res) => {
-  if (!req.body?.title) throw new HttpError(400, 'Course title is required');
+  const n0 = v.text(req.body?.title, 'Course title', { required: true, max: 160 });
+  const data = checkCourseFields(pick(req.body, COURSE_FIELDS));
+  data.title = n0;
   const n = await nextSeq('course');
-  const data = pick(req.body, COURSE_FIELDS);
   if (Array.isArray(req.body.instructors)) data.instructors = await onlyTeachers(req.body.instructors);
   const course = await Course.create({ ...data, code: `NZL-${String(n).padStart(3, '0')}` });
   res.status(201).json({ course });
@@ -180,7 +196,7 @@ export const updateCourse = asyncHandler(async (req, res) => {
   const { course } = await access(req);
   if (!canManage(req.user, course)) throw new HttpError(403, 'Not allowed');
   // Certificates are the admin's call: a teacher cannot switch automatic certificates on or off.
-  Object.assign(course, pick(req.body, isAdmin(req.user) ? COURSE_FIELDS : COURSE_FIELDS.filter((f) => f !== 'autoCertificate')));
+  Object.assign(course, checkCourseFields(pick(req.body, isAdmin(req.user) ? COURSE_FIELDS : COURSE_FIELDS.filter((f) => f !== 'autoCertificate'))));
   if (req.body.status && ['draft', 'published'].includes(req.body.status)) course.status = req.body.status;
   if (isAdmin(req.user) && Array.isArray(req.body.instructors)) course.instructors = await onlyTeachers(req.body.instructors, course.instructors);
   await course.save();
@@ -191,12 +207,45 @@ export const saveCurriculum = asyncHandler(async (req, res) => {
   const { course } = await access(req);
   const sections = req.body?.sections;
   if (!Array.isArray(sections)) throw new HttpError(400, 'sections must be a list');
-  course.sections = sections.map((s) => ({
-    ...(s._id ? { _id: s._id } : {}),
-    title: s.title,
-    lessons: (s.lessons || []).map((l) => ({ ...(l._id ? { _id: l._id } : {}), ...pick(l, ['title', 'type', 'content', 'url', 'durationMin']) })),
-  }));
+  if (sections.length > 100) throw new HttpError(400, 'A course can have at most 100 sections');
+  // Files attached to class notes: only files uploaded for this course as class-note files can be used.
+  const wanted = [...new Set(sections.flatMap((s) => (Array.isArray(s?.lessons) ? s.lessons : []).flatMap((l) => (Array.isArray(l?.files) ? l.files : []).map((f) => String(f?.file || f)))))];
+  if (wanted.some((i) => !mongoose.isValidObjectId(i))) throw new HttpError(400, 'Invalid file');
+  const known = new Map((wanted.length ? await StoredFile.find({ _id: { $in: wanted }, course: course._id, kind: 'lesson' }).select('-data').lean() : []).map((f) => [sid(f._id), f]));
+  course.sections = sections.map((s, si) => {
+    v.object(s, `Section ${si + 1}`);
+    const lessons = v.list(s.lessons, `Lessons of section ${si + 1}`, { max: 300 });
+    return {
+      ...(s._id && mongoose.isValidObjectId(s._id) ? { _id: s._id } : {}),
+      title: v.text(s.title, `Section ${si + 1} title`, { required: true, max: 160 }),
+      lessons: lessons.map((l, li) => {
+        v.object(l, `Lesson ${li + 1} of section ${si + 1}`);
+        const type = l.type === undefined ? 'reading' : l.type;
+        if (!LESSON_TYPES.includes(type)) throw new HttpError(400, `Lesson ${li + 1} of section ${si + 1}: unknown type`);
+        return {
+          ...(l._id && mongoose.isValidObjectId(l._id) ? { _id: l._id } : {}),
+          title: v.text(l.title, `Lesson ${li + 1} of section ${si + 1} title`, { required: true, max: 160 }),
+          type,
+          content: v.text(l.content, 'Lesson text', { max: 20000 }) ?? '',
+          url: v.text(l.url, 'Lesson link', { max: 600 }) ?? '',
+          ...(l.durationMin !== undefined && l.durationMin !== null && l.durationMin !== '' ? { durationMin: v.number(l.durationMin, 'Lesson duration', { min: 0, max: 1000 }) } : {}),
+          ...(type === 'class' ? {
+            classDate: v.date(l.classDate, 'Class date', { required: false, pastDays: 365 * 5, futureDays: 365 }),
+            files: v.list(l.files, 'Class files', { max: 8 }).map((f) => {
+              const row = known.get(String(f?.file || f));
+              if (!row) throw new HttpError(400, 'A class file could not be found. Please upload it again.');
+              return { file: row._id, name: row.name, size: row.size, mime: row.mime };
+            }),
+          } : {}),
+        };
+      }),
+    };
+  });
   await course.save();
+  // Files used by class notes are marked as kept; class files no longer used by any lesson are deleted.
+  const used = course.sections.flatMap((sec) => sec.lessons.flatMap((l) => (l.files || []).map((f) => f.file)));
+  if (used.length) await StoredFile.updateMany({ _id: { $in: used } }, { attached: true });
+  await deleteStoredFiles({ course: course._id, kind: 'lesson', attached: true, _id: { $nin: used } });
   // keep progress consistent if lessons were removed
   const valid = new Set(lessonIds(course));
   const ens = await Enrollment.find({ course: course._id, completedLessons: { $exists: true, $ne: [] } });
@@ -343,6 +392,15 @@ export const listAssignments = asyncHandler(async (req, res) => {
 });
 
 const ASSIGN_FIELDS = ['title', 'instructions', 'dueDate', 'maxPoints', 'allowLate', 'requireAttachment'];
+function cleanAssignFields(d, { creating = false } = {}) {
+  if (creating || d.title !== undefined) d.title = v.text(d.title, 'Title', { required: true, max: 160 });
+  if (d.instructions !== undefined) d.instructions = v.text(d.instructions, 'Instructions', { max: 8000 }) ?? '';
+  if (d.dueDate !== undefined) d.dueDate = v.date(d.dueDate, 'Due date', { required: false, pastDays: 365 * 3, futureDays: 365 * 3 }) || undefined;
+  if (d.maxPoints !== undefined) d.maxPoints = v.number(d.maxPoints, 'Maximum marks', { min: 1, max: 1000 });
+  if (d.allowLate !== undefined) d.allowLate = d.allowLate === true;
+  if (d.requireAttachment !== undefined) d.requireAttachment = d.requireAttachment === true;
+  return d;
+}
 const MAX_FILES = 5;
 const MAX_LINKS = 5;
 
@@ -384,8 +442,7 @@ function checkAssign(d) {
 
 export const createAssignment = asyncHandler(async (req, res) => {
   const { course } = await access(req);
-  if (!req.body?.title) throw new HttpError(400, 'Title is required');
-  const data = pick(req.body, ASSIGN_FIELDS);
+  const data = cleanAssignFields(pick(req.body || {}, ASSIGN_FIELDS), { creating: true });
   checkAssign(data);
   const audience = await audienceFields(course, req.body);
   const plan = await planFiles(req.body.attachmentIds, { course: course._id, owner: req.user._id, kind: 'assignment' });
@@ -405,7 +462,7 @@ async function ownAssignment(req) {
 export const updateAssignment = asyncHandler(async (req, res) => {
   const { a, manage, course } = await ownAssignment(req);
   if (!manage) throw new HttpError(403, 'Not allowed');
-  const data = pick(req.body, ASSIGN_FIELDS);
+  const data = cleanAssignFields(pick(req.body || {}, ASSIGN_FIELDS));
   checkAssign(data);
   Object.assign(a, await audienceFields(course, req.body, a));
   let plan = null;
@@ -463,10 +520,12 @@ export const gradeSubmission = asyncHandler(async (req, res) => {
   const { manage } = await access(req, sub.course);
   if (!manage) throw new HttpError(403, 'Not allowed');
   const a = await Assignment.findById(sub.assignment);
+  // An empty box or null is "no marks given yet", not zero marks.
+  if (req.body?.grade === null || req.body?.grade === undefined || req.body?.grade === '' || typeof req.body?.grade === 'boolean') throw new HttpError(400, 'Enter the marks first');
   const grade = Number(req.body.grade);
   if (!Number.isFinite(grade) || grade < 0 || grade > a.maxPoints) throw new HttpError(400, `Marks must be between 0 and ${a.maxPoints}`);
   const before = sub.gradedAt ? sub.grade : null;
-  Object.assign(sub, { grade, feedback: req.body.feedback || '', gradedAt: new Date(), gradedBy: req.user._id });
+  Object.assign(sub, { grade, feedback: v.text(req.body.feedback, 'Feedback', { max: 4000 }) ?? '', gradedAt: new Date(), gradedBy: req.user._id });
   await sub.save();
   notifyUsers([sub.student], { email: true, title: `Assignment marked: ${a.title}`, body: `You got ${grade} out of ${a.maxPoints}`, tag: `grade-${sub._id}`, urls: learnUrl(sub.course) });
   await audit(req, 'grade.assignment', { entity: 'Submission', entityId: sub._id, summary: `Assignment "${a.title}" marked ${grade}/${a.maxPoints}${before !== null ? ` (was ${before})` : ''}`, details: { student: sub.student, assignment: a._id, before, after: grade } });
@@ -498,11 +557,12 @@ async function settleExpired(filter) {
 
 function cleanQuestions(list, kind) {
   if (!Array.isArray(list) || !list.length) throw new HttpError(400, 'Add at least one question');
+  if (list.length > 200) throw new HttpError(400, 'A quiz can have at most 200 questions');
   return list.map((q, i) => {
     const n = i + 1;
-    const type = Q_TYPES.includes(q.type) ? q.type : 'mcq';
+    const type = Q_TYPES.includes(q?.type) ? q.type : 'mcq';
     if (kind !== 'weekly' && !isAuto({ type })) throw new HttpError(400, `Question ${n}: written and coding questions are only for a weekly grand quiz`);
-    if (!q.text?.trim()) throw new HttpError(400, `Question ${n} has no text`);
+    if (q === null || typeof q !== 'object' || typeof q.text !== 'string' || !q.text.trim()) throw new HttpError(400, `Question ${n} has no text`);
     const points = Number(q.points) || 1;
     if (!Number.isInteger(points) || points < 1 || points > 100) throw new HttpError(400, `Question ${n}: marks must be a whole number from 1 to 100`);
     const base = {
@@ -582,12 +642,12 @@ export const listQuizzes = asyncHandler(async (req, res) => {
 
 export const createQuiz = asyncHandler(async (req, res) => {
   const { course } = await access(req);
-  if (!req.body?.title) throw new HttpError(400, 'Title is required');
+  const title = v.text(req.body?.title, 'Title', { required: true, max: 160 });
   const audience = await audienceFields(course, req.body);
   const settings = quizSettings(req.body);
   const quiz = await Quiz.create({
-    ...audience, ...settings, course: course._id, title: req.body.title, description: req.body.description,
-    maxAttempts: req.body.maxAttempts ?? 1, published: req.body.published !== false,
+    ...audience, ...settings, course: course._id, title, description: v.text(req.body.description, 'Description', { max: 2000 }),
+    maxAttempts: req.body.maxAttempts === undefined ? 1 : v.number(req.body.maxAttempts, 'Attempts', { min: 0, max: 20, int: true }), published: req.body.published !== false,
     questions: cleanQuestions(req.body.questions, settings.kind), createdBy: req.user._id,
   });
   if (quiz.published) courseStudents(course._id, quiz).then((ids) => notifyUsers(ids, { email: true, title: `New ${quiz.kind === 'weekly' ? 'weekly quiz' : 'quiz'}: ${quiz.title}`, body: `${course.title}${quiz.timeLimit ? ` · ${quiz.timeLimit} minutes` : ''}`, tag: `quiz-${quiz._id}`, urls: learnUrl(course._id) }));
@@ -626,7 +686,12 @@ export const updateQuiz = asyncHandler(async (req, res) => {
   const { quiz, manage, course } = await ownQuiz(req);
   if (!manage) throw new HttpError(403, 'Not allowed');
   const wasPublished = quiz.published;
-  Object.assign(quiz, pick(req.body, ['title', 'description', 'maxAttempts', 'published']), quizSettings(req.body));
+  const upd = pick(req.body || {}, ['title', 'description', 'maxAttempts', 'published']);
+  if (upd.title !== undefined) upd.title = v.text(upd.title, 'Title', { required: true, max: 160 });
+  if (upd.description !== undefined) upd.description = v.text(upd.description, 'Description', { max: 2000 }) ?? '';
+  if (upd.maxAttempts !== undefined) upd.maxAttempts = v.number(upd.maxAttempts, 'Attempts', { min: 0, max: 20, int: true });
+  if (upd.published !== undefined) upd.published = upd.published === true;
+  Object.assign(quiz, upd, quizSettings(req.body));
   Object.assign(quiz, await audienceFields(course, req.body, quiz));
   if (req.body.questions) {
     const next = cleanQuestions(req.body.questions, quiz.kind);
@@ -655,7 +720,9 @@ export const deleteQuiz = asyncHandler(async (req, res) => {
 });
 
 // Timed quizzes: pressing Start opens the paper and starts the clock on the server.
-export const startQuiz = asyncHandler(async (req, res) => {
+export const startQuiz = asyncHandler(async (req, res) => withLock(`quiz:${req.params.id}:${req.user._id}`, () => doStart(req, res)));
+
+async function doStart(req, res) {
   if (!isStudent(req.user)) throw new HttpError(403, 'Only students take quizzes');
   const { quiz, course, enrollment } = await ownQuiz(req);
   if (!quiz.published || !visibleFor(quiz, { batch: await batchFor(course, enrollment, req.user), student: req.user._id })) throw new HttpError(404, 'Quiz not found');
@@ -674,7 +741,7 @@ export const startQuiz = asyncHandler(async (req, res) => {
     }
   }
   res.status(201).json({ attempt: { _id: open._id }, remainingMs: Math.max(0, +open.expiresAt - Date.now()), quiz: studentQuizView(quiz, true) });
-});
+}
 
 const cleanChoice = (c, q) => {
   if (c === null || c === undefined || c === '') return null;
@@ -682,7 +749,9 @@ const cleanChoice = (c, q) => {
   return Number.isInteger(n) && n >= 0 && n < (q.options || []).length ? n : null;
 };
 
-export const attemptQuiz = asyncHandler(async (req, res) => {
+export const attemptQuiz = asyncHandler(async (req, res) => withLock(`quiz:${req.params.id}:${req.user._id}`, () => doAttempt(req, res)));
+
+async function doAttempt(req, res) {
   if (!isStudent(req.user)) throw new HttpError(403, 'Only students take quizzes');
   const { quiz, course, enrollment } = await ownQuiz(req);
   if (!quiz.published || !visibleFor(quiz, { batch: await batchFor(course, enrollment, req.user), student: req.user._id })) throw new HttpError(404, 'Quiz not found');
@@ -724,7 +793,7 @@ export const attemptQuiz = asyncHandler(async (req, res) => {
     hasWritten,
     attemptsLeft: quiz.maxAttempts ? quiz.maxAttempts - used - 1 : null,
   });
-});
+}
 
 export const listAttempts = asyncHandler(async (req, res) => {
   const { quiz, manage } = await ownQuiz(req);
@@ -816,8 +885,7 @@ export const listAnnouncements = asyncHandler(async (req, res) => {
 
 export const createAnnouncement = asyncHandler(async (req, res) => {
   const { course } = await access(req);
-  if (!req.body?.title) throw new HttpError(400, 'Title is required');
-  const a = await Announcement.create({ course: course._id, title: req.body.title, body: req.body.body, author: req.user._id });
+  const a = await Announcement.create({ course: course._id, title: v.text(req.body?.title, 'Title', { required: true, max: 160 }), body: v.text(req.body?.body, 'Message', { max: 4000 }), author: req.user._id });
   // Tell the enrolled students, even when the site is closed.
   Enrollment.find({ course: course._id }).distinct('student')
     .then((ids) => notifyUsers(ids, { email: true, title: `${course.title}: ${a.title}`, body: (a.body || '').slice(0, 300), tag: `ann-${a._id}`, urls: learnUrl(course._id) }))
@@ -1082,15 +1150,19 @@ export const createTeacher = asyncHandler(async (req, res) => {
   }
 
   // A new person: needs a login.
-  if (!String(b.name || '').trim()) throw new HttpError(400, 'Name is required');
-  const email = String(b.email || '').toLowerCase().trim();
+  const tname = v.text(b.name, 'Name', { required: true, max: 120 });
+  const email = v.email(b.email, 'Email');
   if (!email) throw new HttpError(400, 'Email is required: it is the teacher\'s login');
   if (await User.exists({ email })) throw new HttpError(409, 'Someone with this email already exists. If they already work here, add them with "Existing employee" instead.');
-  const password = b.password || randomPassword();
-  if (password.length < 8) throw new HttpError(400, 'Password must be at least 8 characters');
+  let password = randomPassword();
+  if (b.password !== undefined && b.password !== null && b.password !== '') {
+    const pw = cleanPassword(b.password);
+    if (pw.error) throw new HttpError(400, pw.error);
+    password = pw.value;
+  }
   const u = await User.create({
-    role: 'teacher', name: b.name, email, phone: b.phone || undefined, designation: b.designation || undefined,
-    password, mustChangePassword: !b.password, joiningDate: new Date().toISOString().slice(0, 10),
+    role: 'teacher', name: tname, email, phone: v.text(b.phone, 'Phone', { max: 30 }), designation: v.text(b.designation, 'Designation', { max: 80 }),
+    password, mustChangePassword: !b.password, joiningDate: dateKey(),
   });
   await setCourseList(u._id, b.courseIds);
   res.status(201).json({ teacher: await teacherView(u), tempPassword: password });

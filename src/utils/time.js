@@ -8,8 +8,24 @@ const timeFmt = new Intl.DateTimeFormat('en-GB', {
   timeZone: TZ, hour: '2-digit', minute: '2-digit', hour12: false,
 });
 
-export const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-export const MONTH_RE = /^\d{4}-\d{2}$/;
+// A date key is valid only if it is a real calendar day: 2026-02-31 and 2026-13-45 are rejected.
+export function isRealDate(s) {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const [y, m, d] = s.split('-').map(Number);
+  if (y < 1900 || y > 2200 || m < 1 || m > 12 || d < 1) return false;
+  return d <= new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+export function isRealMonth(s) {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}$/.test(s)) return false;
+  const [y, m] = s.split('-').map(Number);
+  return y >= 1900 && y <= 2200 && m >= 1 && m <= 12;
+}
+// These behave like regular expressions (so `match: DATE_RE` in schemas and `DATE_RE.test(x)` in controllers keep working),
+// but they also refuse impossible dates and months.
+class RealDateRe extends RegExp { test(s) { return isRealDate(s); } }
+class RealMonthRe extends RegExp { test(s) { return isRealMonth(s); } }
+export const DATE_RE = new RealDateRe('^\\d{4}-\\d{2}-\\d{2}$');
+export const MONTH_RE = new RealMonthRe('^\\d{4}-\\d{2}$');
 export const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 export const dateKey = (d = new Date()) => dateFmt.format(d); // YYYY-MM-DD
@@ -53,6 +69,12 @@ export function datesBetween(from, to) {
     d.setUTCDate(d.getUTCDate() + 1);
   }
   return out;
+}
+
+export function addMonths(month, n) {
+  const [y, m] = month.split('-').map(Number);
+  const t = y * 12 + (m - 1) + n;
+  return `${Math.floor(t / 12)}-${String((t % 12) + 1).padStart(2, '0')}`;
 }
 
 export function monthRange(month) {

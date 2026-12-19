@@ -6,6 +6,8 @@ import { getSettings } from '../models/Setting.js';
 import { HttpError, asyncHandler, pick } from '../utils/helpers.js';
 import { DATE_RE, dateKey, datesBetween, weekdayOfKey } from '../utils/time.js';
 import { notifyRoles, notifyUsers } from '../utils/push.js';
+import { leaveBalance, workingDaysIn } from '../utils/leaveBalance.js';
+import * as v from '../utils/validate.js';
 
 const isAdmin = (u) => u.role === 'admin';
 const sid = (v) => String(v?._id || v);
@@ -14,32 +16,7 @@ const STAFF = ['employee', 'intern'];
 const audienceFor = (role) => ({ audience: { $in: STAFF.includes(role) ? ['all', 'everyone', role] : ['everyone', role] } });
 const NOTICE_ROLES = { all: ['employee', 'intern'], employee: ['employee'], intern: ['intern'], student: ['student'], teacher: ['teacher'], everyone: ['employee', 'intern', 'student', 'teacher'] };
 
-// Working days in a leave that fall inside [from, to], skipping weekly off days and holidays.
-function workingDays(l, from, to, settings) {
-  const hol = new Set(settings.holidays.map((h) => h.date));
-  const off = new Set(settings.weekendDays);
-  const a = l.fromDate < from ? from : l.fromDate;
-  const b = l.toDate > to ? to : l.toDate;
-  if (a > b) return 0;
-  return datesBetween(a, b).filter((d) => !hol.has(d) && !off.has(weekdayOfKey(d))).length;
-}
-
-async function leaveBalance(userId, settings) {
-  const year = dateKey().slice(0, 4);
-  const from = `${year}-01-01`;
-  const to = `${year}-12-31`;
-  const leaves = await Leave.find({ user: userId, status: { $in: ['approved', 'pending'] }, fromDate: { $lte: to }, toDate: { $gte: from } }).lean();
-  const out = {};
-  for (const k of ['casual', 'sick']) {
-    const quota = settings.leaveQuota?.[k] ?? 0;
-    const mine = leaves.filter((l) => l.type === k);
-    const used = mine.filter((l) => l.status === 'approved').reduce((s, l) => s + workingDays(l, from, to, settings), 0);
-    const pending = mine.filter((l) => l.status === 'pending').reduce((s, l) => s + workingDays(l, from, to, settings), 0);
-    out[k] = { quota, used, pending, left: Math.max(0, quota - used - pending) };
-  }
-  out.other = { used: leaves.filter((l) => l.type === 'other' && l.status === 'approved').reduce((s, l) => s + workingDays(l, from, to, settings), 0) };
-  return out;
-}
+const workingDays = workingDaysIn;
 
 // ----- employee home -----
 export const home = asyncHandler(async (req, res) => {
@@ -100,9 +77,20 @@ export const markAllRead = asyncHandler(async (req, res) => {
 });
 
 const NOTICE_FIELDS = ['title', 'body', 'audience', 'pinned'];
+const AUDIENCES = ['all', 'employee', 'intern', 'student', 'teacher', 'everyone'];
+function cleanNotice(b, { creating }) {
+  const out = {};
+  if (creating || b.title !== undefined) out.title = v.text(b.title, 'Title', { required: true, max: 160 });
+  if (b.body !== undefined) out.body = v.text(b.body, 'Message', { max: 5000 }) ?? '';
+  if (b.audience !== undefined) {
+    if (!AUDIENCES.includes(b.audience)) throw new HttpError(400, 'Choose who the notice is for');
+    out.audience = b.audience;
+  }
+  if (b.pinned !== undefined) out.pinned = b.pinned === true;
+  return out;
+}
 export const createNotice = asyncHandler(async (req, res) => {
-  if (!req.body?.title?.trim()) throw new HttpError(400, 'Title is required');
-  const n = await Notice.create({ ...pick(req.body, NOTICE_FIELDS), author: req.user._id, readBy: [req.user._id] });
+  const n = await Notice.create({ ...cleanNotice(req.body || {}, { creating: true }), author: req.user._id, readBy: [req.user._id] });
   // Push to phones and computers even when the site is closed (fire and forget).
   notifyRoles(NOTICE_ROLES[n.audience] || [], { email: true, title: n.title, body: (n.body || '').slice(0, 300), tag: `notice-${n._id}` }).catch((e) => console.error('push failed', e.message));
   res.status(201).json({ notice: n });
@@ -110,7 +98,7 @@ export const createNotice = asyncHandler(async (req, res) => {
 export const updateNotice = asyncHandler(async (req, res) => {
   const n = await Notice.findById(req.params.id);
   if (!n) throw new HttpError(404, 'Notice not found');
-  Object.assign(n, pick(req.body, NOTICE_FIELDS));
+  Object.assign(n, cleanNotice(req.body || {}, { creating: false }));
   await n.save();
   res.json({ notice: n });
 });
@@ -123,8 +111,10 @@ export const deleteNotice = asyncHandler(async (req, res) => {
 
 // ----- tasks -----
 const TASK_FIELDS = ['title', 'description', 'priority', 'dueDate'];
-function checkTask(d) {
-  if (d.dueDate && !DATE_RE.test(d.dueDate)) throw new HttpError(400, 'Due date must be YYYY-MM-DD');
+function checkTask(d, { creating = false } = {}) {
+  if (creating || d.title !== undefined) d.title = v.text(d.title, 'Title', { required: true, max: 160 });
+  if (d.description !== undefined) d.description = v.text(d.description, 'Details', { max: 4000 }) ?? '';
+  if (d.dueDate !== undefined) d.dueDate = v.date(d.dueDate, 'Due date', { required: false, pastDays: 365 * 3, futureDays: 365 * 5 }) || undefined;
   if (d.priority && !['low', 'medium', 'high'].includes(d.priority)) throw new HttpError(400, 'Invalid priority');
 }
 
@@ -144,11 +134,10 @@ export const listTasks = asyncHandler(async (req, res) => {
 });
 
 export const createTask = asyncHandler(async (req, res) => {
-  if (!req.body?.title?.trim()) throw new HttpError(400, 'Title is required');
   const person = await User.findOne({ _id: req.body.assignee, role: { $in: STAFF_ROLES }, isActive: true });
   if (!person) throw new HttpError(400, 'Choose an active employee or intern');
   const d = pick(req.body, TASK_FIELDS);
-  checkTask(d);
+  checkTask(d, { creating: true });
   const t = await Task.create({ ...d, assignee: person._id, createdBy: req.user._id });
   notifyUsers([person._id], { email: true, title: `New task: ${t.title}`, body: `Assigned by ${req.user.name}${t.dueDate ? ` · due ${t.dueDate}` : ''}`, tag: `task-${t._id}`, urls: { staff: '/tasks' } }, { exclude: req.user._id });
   res.status(201).json({ task: t });
@@ -219,9 +208,12 @@ export const team = asyncHandler(async (_req, res) => {
 export const updateProfile = asyncHandler(async (req, res) => {
   const u = await User.findById(req.user._id);
   const b = req.body || {};
-  if (b.phone !== undefined) u.phone = String(b.phone).slice(0, 30);
-  if (b.address !== undefined) u.address = String(b.address).slice(0, 300);
-  if (b.emergencyContact) u.emergencyContact = { name: String(b.emergencyContact.name || '').slice(0, 80), phone: String(b.emergencyContact.phone || '').slice(0, 30) };
+  if (b.phone !== undefined) u.phone = v.text(b.phone, 'Phone', { max: 30 }) ?? '';
+  if (b.address !== undefined) u.address = v.text(b.address, 'Address', { max: 300 }) ?? '';
+  if (b.emergencyContact) {
+    v.object(b.emergencyContact, 'Emergency contact');
+    u.emergencyContact = { name: v.text(b.emergencyContact.name, 'Emergency contact name', { max: 80 }) ?? '', phone: v.text(b.emergencyContact.phone, 'Emergency contact phone', { max: 30 }) ?? '' };
+  }
   await u.save();
   res.json({ user: u });
 });

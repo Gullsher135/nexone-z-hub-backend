@@ -4,10 +4,18 @@ import { DATE_RE } from '../utils/time.js';
 const { Schema } = mongoose;
 const ref = (name, extra = {}) => ({ type: Schema.Types.ObjectId, ref: name, ...extra });
 
+const fileRefSchema = new Schema(
+  { file: ref('StoredFile', { required: true }), name: String, size: Number, mime: String },
+  { _id: false }
+);
+
 // ---------- Course (NexoneZ Learn) ----------
+// type 'class' = a note for a physical class: the date, what was taught, and slides / photos of the board / code files.
 const lessonSchema = new Schema({
   title: { type: String, required: true, trim: true, maxlength: 160 },
-  type: { type: String, enum: ['video', 'reading', 'link', 'file'], default: 'reading' },
+  type: { type: String, enum: ['video', 'reading', 'link', 'file', 'class'], default: 'reading' },
+  classDate: { type: String, match: DATE_RE },
+  files: [fileRefSchema], // class notes: slides, photos, code
   content: { type: String, maxlength: 20000 }, // reading text
   url: { type: String, trim: true, maxlength: 600 }, // video, link or file
   durationMin: { type: Number, min: 0, max: 1000 },
@@ -58,7 +66,7 @@ const storedFileSchema = new Schema(
     course: ref('Course', { index: true, required() { return this.kind !== 'project'; } }),
     project: ref('Project', { index: true }), // project documents (NexoneZ Flow) belong to a project instead of a course
     owner: ref('User', { required: true, index: true }),
-    kind: { type: String, enum: ['submission', 'assignment', 'project'], required: true },
+    kind: { type: String, enum: ['submission', 'assignment', 'project', 'lesson'], required: true },
     name: { type: String, required: true, maxlength: 160 },
     mime: { type: String, default: 'application/octet-stream', maxlength: 120 },
     size: { type: Number, required: true, min: 1 },
@@ -69,11 +77,6 @@ const storedFileSchema = new Schema(
   },
   { timestamps: true }
 );
-const fileRefSchema = new Schema(
-  { file: ref('StoredFile', { required: true }), name: String, size: Number, mime: String },
-  { _id: false }
-);
-
 // ---------- Assignments ----------
 const assignmentSchema = new Schema(
   {

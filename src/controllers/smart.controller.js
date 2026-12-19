@@ -20,10 +20,16 @@ export const Plan = mongoose.model('MyPlan', new Schema({
 const Cache = mongoose.model('AiCache', new Schema({ key: { type: String, unique: true }, value: Schema.Types.Mixed, n: Number, at: Date }));
 
 const DAILY_LIMIT = 15;
-export async function ai(req, prompt) {
+// Counts one AI use for this person today; refuses when the daily allowance is spent.
+export async function useAiAllowance(req) {
   if (!process.env.GEMINI_API_KEY) throw new HttpError(503, 'AI is not set up yet. Add GEMINI_API_KEY on the server.');
   const use = await Cache.findOneAndUpdate({ key: `use:${req.user._id}:${dateKey()}` }, { $inc: { n: 1 } }, { upsert: true, new: true });
   if (use.n > (req.user.role === 'student' ? DAILY_LIMIT : DAILY_LIMIT * 4)) throw new HttpError(429, 'Your AI limit for today is used up. Try again tomorrow.');
+}
+export async function ai(req, prompt) {
+  await useAiAllowance(req);
+  const lang = { roman: 'Reply in Roman Urdu.', urdu: 'Reply in Urdu script.' }[req.headers['x-lang']];
+  if (lang) prompt = `${lang}\n${prompt}`;
   const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
@@ -127,7 +133,7 @@ const tally = async (Model, match = {}) => Object.fromEntries((await Model.aggre
 const pct = (a, b) => (b ? Math.round((a / b) * 100) : null);
 
 // Totals and percentages only: no names and no money amounts leave the server.
-async function snapshot() {
+export async function snapshot() {
   const today = dateKey();
   const since = addDays(today, -30);
   const ago = (d) => new Date(Date.now() - d * 864e5);

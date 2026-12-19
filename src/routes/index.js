@@ -27,7 +27,11 @@ import * as coach from '../controllers/coach.controller.js';
 import * as ai from '../controllers/ai.controller.js';
 import * as extras from '../controllers/extras.controller.js';
 import * as assist from '../controllers/assist.controller.js';
+import * as more from '../controllers/more.controller.js';
+import * as people from '../controllers/people.controller.js';
 import * as smart from '../controllers/smart.controller.js';
+import * as aiQuiz from '../controllers/aiQuiz.controller.js';
+import { clientIp } from '../utils/helpers.js';
 
 const router = Router();
 
@@ -35,12 +39,24 @@ const aiLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 20, standardHeade
 const smartLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 100, standardHeaders: true, legacyHeaders: false, message: { message: 'Too many requests. Please wait a few minutes.' } });
 router.post('/ai/draft', aiLimiter, protect, teachRoles, ai.draft);
 
+// Two limits protect the login. One counts per visitor address; the other counts wrong passwords per account, so a
+// guesser who keeps changing address (or hides behind many) still cannot try more than a few passwords on one account.
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 30,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: (req) => clientIp(req) || 'unknown',
   message: { message: 'Too many login attempts. Please try again in a few minutes.' },
+});
+const accountLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 8, // wrong passwords per account per 15 minutes; a correct login is not counted
+  skipSuccessfulRequests: true,
+  standardHeaders: false,
+  legacyHeaders: false,
+  keyGenerator: (req) => `acct:${typeof req.body?.email === 'string' ? req.body.email.toLowerCase().trim().slice(0, 160) : 'none'}`,
+  message: { message: 'Too many wrong passwords for this account. Please wait 15 minutes, or ask the admin to reset your password.' },
 });
 
 const syncLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 40, standardHeaders: true, legacyHeaders: false, message: { message: 'Too many requests.' } });
@@ -48,7 +64,7 @@ const syncLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 40, standardHea
 router.get('/health', (_req, res) => res.json({ ok: true, time: new Date().toISOString(), uptimeSeconds: Math.round(process.uptime()) }));
 
 // ---- auth ----
-router.post('/auth/login', loginLimiter, auth.login);
+router.post('/auth/login', loginLimiter, accountLimiter, auth.login);
 router.get('/auth/me', protect, auth.me);
 router.post('/auth/change-password', protect, auth.changePassword);
 
@@ -182,6 +198,7 @@ router.get('/lms/files/:id', protect, files.downloadFile);
 router.post('/lms/assignments/:id/submit', protect, requireRole('student'), lms.submitAssignment);
 router.get('/lms/assignments/:id/submissions', protect, teachRoles, lms.listSubmissions);
 router.patch('/lms/submissions/:id/grade', protect, teachRoles, lms.gradeSubmission);
+router.post('/lms/courses/:id/ai-quiz', smartLimiter, protect, teachRoles, aiQuiz.generateFromLesson);
 router.get('/lms/courses/:id/quizzes', protect, lms.listQuizzes);
 router.post('/lms/courses/:id/quizzes', protect, teachRoles, lms.createQuiz);
 router.get('/lms/quizzes/:id', protect, lms.getQuiz);
@@ -239,6 +256,8 @@ router.get('/pay/payments/:id', protect, pay.receipt);
 router.get('/pay/salaries', protect, adminOnly, pay.salaryList);
 router.put('/pay/salaries/:userId', protect, adminOnly, pay.setSalary);
 router.get('/pay/payroll', protect, adminOnly, pay.payrollList);
+router.get('/pay/payroll-rules', protect, adminOnly, pay.getPayrollRules);
+router.put('/pay/payroll-rules', protect, adminOnly, pay.setPayrollRules);
 router.post('/pay/payroll/generate', protect, adminOnly, pay.generatePayroll);
 router.patch('/pay/payslips/:id', protect, adminOnly, pay.updatePayslip);
 router.post('/pay/payslips/:id/pay', protect, adminOnly, pay.payPayslip);
@@ -323,6 +342,20 @@ router.post('/smart/assist', smartLimiter, protect, assist.assist);
 router.post('/coach/:id/nudge/:student', protect, teachRoles, coach.nudge);
 router.post('/coach/plans/:id/note', protect, teachRoles, coach.saveNote);
 router.post('/coach/lates/:id/:action', protect, adminOnly, coach.decideLate);
+router.get('/more/library', protect, more.library);
+router.get('/more/kb', protect, more.kbList);
+router.post('/more/kb', smartLimiter, protect, adminOnly, more.kbSave);
+router.delete('/more/kb/:id', protect, adminOnly, more.kbDelete);
+router.post('/more/kb/ask', smartLimiter, protect, more.kbAsk);
+router.get('/more/backup', protect, adminOnly, more.backup);
+router.get('/public/parent/:token', syncLimiter, people.parentView);
+router.get('/public/portfolio/:slug', syncLimiter, people.portfolio);
+router.get('/more/students', protect, adminOnly, people.students);
+router.post('/more/parent-link', smartLimiter, protect, adminOnly, people.makeParentLink);
+router.get('/more/profile', protect, people.myProfile);
+router.post('/more/profile', smartLimiter, protect, people.saveProfile);
+router.get('/more/similar', protect, teachRoles, people.similarList);
+router.get('/more/similar/:id', protect, teachRoles, people.similar);
 router.get('/cron/coach', syncLimiter, coach.daily);
 router.get('/cron/reminders', syncLimiter, cron.reminders);
 router.get('/flow/share/:token', syncLimiter, flow.publicShare);

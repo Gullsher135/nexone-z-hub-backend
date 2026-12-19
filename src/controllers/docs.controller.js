@@ -60,8 +60,8 @@ export const createLetter = asyncHandler(async (req, res) => {
   if (b.type === 'warning') {
     if (!u.isActive) throw new HttpError(400, 'This person is no longer active');
     if (!SEVERITY.includes(b.severity)) throw new HttpError(400, 'Choose how serious this is');
-    if (!String(b.subject || '').trim()) throw new HttpError(400, 'Write a subject');
-    if (String(b.reason || '').trim().length < 10) throw new HttpError(400, 'Explain what happened (at least a sentence)');
+    if (typeof b.subject !== 'string' || !b.subject.trim()) throw new HttpError(400, 'Write a subject');
+    if (typeof b.reason !== 'string' || b.reason.trim().length < 10) throw new HttpError(400, 'Explain what happened (at least a sentence)');
     data.severity = b.severity;
     data.subject = b.subject.trim().slice(0, 140);
     data.reason = b.reason.trim().slice(0, 3000);
