@@ -124,19 +124,54 @@ test('payroll: full attendance means no deduction', async () => {
   assert.equal(r.perDay, 1000);
 });
 
-test('payroll: each absent day costs base / working days', async () => {
+test('payroll: missing days are only FLAGGED, nothing is deducted until the admin chooses', async () => {
   stub({ present: WORKING.slice(0, 23) }); // 3 days missing
   const r = await compute(staff(), profile(26000), '2026-10', settings);
   assert.equal(r.absentDays, 3);
-  assert.equal(r.absentDeduction, 3000);
+  assert.deepEqual(r.absentDetails.map((d) => d.reason), ['no-leave', 'no-leave', 'no-leave']);
+  assert.equal(r.absentDeduction, 0);
+  assert.deepEqual(r.deductDates, []);
   assert.equal(r.paidDays, 23);
+});
+
+test('payroll: each day the admin ticks costs base / working days', async () => {
+  stub({ present: WORKING.slice(0, 23) });
+  const r = await compute(staff(), profile(26000), '2026-10', settings, [WORKING[23], WORKING[24]]);
+  assert.equal(r.absentDeduction, 2000);
+  assert.deepEqual(r.deductDates, [WORKING[23], WORKING[24]]);
+  const all = await compute(staff(), profile(26000), '2026-10', settings, WORKING.slice(23));
+  assert.equal(all.absentDeduction, 3000);
+});
+
+test('payroll: a day that is not flagged (attended / excused) can never be ticked for deduction', async () => {
+  stub({ present: WORKING.slice(0, 23) });
+  const r = await compute(staff(), profile(26000), '2026-10', settings, [WORKING[0], '2026-10-14', 'junk', WORKING[25]]);
+  assert.deepEqual(r.deductDates, [WORKING[25]]);
+  assert.equal(r.absentDeduction, 1000);
+});
+
+test('payroll: a pending leave request puts the day on hold instead of flagging it', async () => {
+  stub({ present: WORKING.slice(0, 23), leaves: [{ status: 'pending', fromDate: WORKING[25], toDate: WORKING[25] }] });
+  const r = await compute(staff(), profile(26000), '2026-10', settings);
+  assert.equal(r.absentDays, 2);
+  assert.deepEqual(r.holdDates, [WORKING[25]]);
+  assert.equal(r.absentDeduction, 0);
+});
+
+test('payroll: a rejected leave that the person took anyway is flagged with the reason "rejected"', async () => {
+  stub({ present: WORKING.slice(0, 23), leaves: [{ status: 'rejected', fromDate: WORKING[24], toDate: WORKING[24] }] });
+  const r = await compute(staff(), profile(26000), '2026-10', settings);
+  assert.equal(r.absentDays, 3);
+  assert.equal(r.absentDetails.find((d) => d.date === WORKING[24]).reason, 'rejected');
+  assert.equal(r.absentDetails.find((d) => d.date === WORKING[23]).reason, 'no-leave');
 });
 
 test('payroll: an approved leave day is not an absence', async () => {
   stub({ present: WORKING.slice(0, 23), leaves: [{ fromDate: WORKING[25], toDate: WORKING[25] }] }); // leave on one of the 3 missing days
   const r = await compute(staff(), profile(26000), '2026-10', settings);
   assert.equal(r.absentDays, 2); // 3 missing, 1 covered by leave
-  assert.equal(r.absentDeduction, 2000);
+  assert.equal(r.absentDeduction, 0);
+  assert.deepEqual(r.absentDetails.map((d) => d.date), [WORKING[23], WORKING[24]]);
 });
 
 test('payroll: a leave that crosses into the month only covers days inside it', async () => {
@@ -150,19 +185,21 @@ test('payroll: someone who joined mid-month is only marked absent from the joini
   const r = await compute(staff({ joiningDate: '2026-10-16' }), profile(26000), '2026-10', settings);
   const after = WORKING.filter((d) => d >= '2026-10-16').length;
   assert.equal(r.absentDays, after);
-  assert.equal(r.absentDeduction, after * 1000);
+  assert.equal(r.absentDeduction, 0);
+  const picked = await compute(staff({ joiningDate: '2026-10-16' }), profile(26000), '2026-10', settings, r.absentDetails.map((d) => d.date));
+  assert.equal(picked.absentDeduction, after * 1000);
 });
 
 test('payroll: the deduction uses the exact day rate, rounded once at the end', async () => {
   stub({ present: WORKING.slice(0, 25) }); // 1 absent
-  const r = await compute(staff(), profile(30000), '2026-10', settings); // 30000 / 26 = 1153.846...
+  const r = await compute(staff(), profile(30000), '2026-10', settings, [WORKING[25]]); // 30000 / 26 = 1153.846...
   assert.equal(r.absentDeduction, Math.round(30000 / 26));
   assert.equal(r.perDay, Math.round(30000 / 26));
 });
 
 test('payroll feeds payslip totals: base + allowance - absence', async () => {
   stub({ present: WORKING.slice(0, 24) }); // 2 absent
-  const slip = { ...(await compute(staff(), profile(26000), '2026-10', settings)), items: [] };
+  const slip = { ...(await compute(staff(), profile(26000), '2026-10', settings, WORKING.slice(24))), items: [] };
   totals(slip);
   assert.equal(slip.gross, 27000);
   assert.equal(slip.net, 25000);

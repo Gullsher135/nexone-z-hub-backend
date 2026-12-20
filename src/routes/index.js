@@ -44,6 +44,7 @@ router.post('/ai/draft', aiLimiter, protect, teachRoles, ai.draft);
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 30,
+  skipSuccessfulRequests: true, // a classroom or office on one WiFi must be able to sign in together; only failed tries count
   standardHeaders: true,
   legacyHeaders: false,
   keyGenerator: (req) => clientIp(req) || 'unknown',

@@ -256,6 +256,7 @@ export const deleteUser = asyncHandler(async (req, res) => {
     Assignment.updateMany({ students: user._id }, { $pull: { students: user._id } }),
     Quiz.updateMany({ students: user._id }, { $pull: { students: user._id } }),
   ]);
+  await audit(req, 'user.delete', { entity: 'User', entityId: user._id, summary: `Permanently deleted ${user.role} ${user.name} (${user.code || user.email || user._id}) and all their records`, details: { role: user.role, code: user.code, force: req.query.force === 'true' } });
   await user.deleteOne();
   res.json({ message: 'Deleted' });
 });

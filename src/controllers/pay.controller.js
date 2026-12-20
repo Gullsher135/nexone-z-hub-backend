@@ -246,21 +246,29 @@ export const setSalary = asyncHandler(async (req, res) => {
 });
 
 // Where a person was present, late or on approved leave inside the period.
+// Which days are excused? Present / late / manual "leave" attendance and APPROVED leave requests. Days inside a still-pending
+// request are put on hold (the admin has not decided yet), and days inside a rejected request are remembered so the payslip can say
+// "leave rejected". Everything else that is missing is flagged for the admin, never deducted by itself.
 async function coveredDays(user, period) {
   const [att, leaves] = await Promise.all([
     Attendance.find({ user: user._id, date: { $gte: period.from, $lte: period.to }, status: { $in: ['present', 'late', 'leave'] } }).select('date').lean(),
-    Leave.find({ user: user._id, status: 'approved', fromDate: { $lte: period.to }, toDate: { $gte: period.from } }).lean(),
+    Leave.find({ user: user._id, status: { $in: ['approved', 'pending', 'rejected'] }, fromDate: { $lte: period.to }, toDate: { $gte: period.from } }).lean(),
   ]);
   const covered = new Set(att.map((a) => a.date));
-  leaves.forEach((l) => datesBetween(l.fromDate < period.from ? period.from : l.fromDate, l.toDate > period.to ? period.to : l.toDate).forEach((d) => covered.add(d)));
-  return covered;
+  const held = new Set();
+  const rejected = new Set();
+  leaves.forEach((l) => {
+    const target = l.status === 'pending' ? held : l.status === 'rejected' ? rejected : covered; // no status (old data) counts as approved
+    datesBetween(l.fromDate < period.from ? period.from : l.fromDate, l.toDate > period.to ? period.to : l.toDate).forEach((d) => target.add(d));
+  });
+  return { covered, held, rejected };
 }
 
 // Works out one person's slip. Returns { skipped } when nothing is due, or the numbers.
-async function compute(user, profile, month, settings) {
+async function compute(user, profile, month, settings, deductDates = []) {
   const period = periodFor(month, settings.payroll?.cycleDay);
-  const covered = await coveredDays(user, period);
-  const out = computePayroll({ user, profile, month, settings, covered, today: dateKey() });
+  const { covered, held, rejected } = await coveredDays(user, period);
+  const out = computePayroll({ user, profile, month, settings, covered, held, rejected, deductDates, today: dateKey() });
   if (out.skipped) return out;
   return { ...out, periodFrom: out.period.from, periodTo: out.period.to };
 }
@@ -286,8 +294,9 @@ export const generatePayroll = asyncHandler(async (req, res) => {
     const skipped = [];
     for (const p of profiles) {
       if (!p.user || !p.user.isActive || !STAFF_ROLES.includes(p.user.role)) continue;
-      const base = await compute(p.user, p, month, settings);
       const existing = await Payslip.findOne({ user: p.user._id, month });
+      // days the admin already ticked stay ticked when a draft is refreshed
+      const base = await compute(p.user, p, month, settings, existing?.deductDates || []);
       if (base.skipped) {
         // Nothing is due (not started yet, already left, or first part-period skipped). A draft made earlier by mistake is removed.
         if (existing?.status === 'draft') await existing.deleteOne();
@@ -329,12 +338,21 @@ export const updatePayslip = asyncHandler(async (req, res) => {
     .map((i) => { v.object(i, 'Each payslip line'); return { label: v.text(i.label, 'Line label', { max: 80 }), amount: Math.round(v.number(i.amount === '' || i.amount === undefined ? 0 : i.amount, 'Line amount', { min: -MAX_MONEY, max: MAX_MONEY })) }; })
     .filter((i) => i.label && i.amount !== 0);
   const note = b.note === undefined ? undefined : v.text(b.note, 'Note', { max: 300 }) ?? '';
-  const before = { net: slip.net, items: slip.items.map((i) => ({ label: i.label, amount: i.amount })) };
+  const before = { net: slip.net, items: slip.items.map((i) => ({ label: i.label, amount: i.amount })), deductDates: [...(slip.deductDates || [])] };
   slip.items = items;
   if (note !== undefined) slip.note = note;
+  // The admin decides which flagged absent days cost money. Only days the system flagged on this payslip can be ticked.
+  if (b.deductDates !== undefined) {
+    const flagged = new Set((slip.absentDetails || []).map((d) => d.date));
+    const picked = [...new Set(v.list(b.deductDates, 'Days to deduct', { max: 400 }).map((d) => String(d)))];
+    const bad = picked.filter((d) => !flagged.has(d));
+    if (bad.length) throw new HttpError(400, `These days are not flagged on this payslip: ${bad.slice(0, 3).join(', ')}`);
+    slip.deductDates = picked.sort();
+    slip.absentDeduction = slip.workingDays > 0 ? Math.round((slip.base / slip.workingDays) * picked.length) : 0;
+  }
   totals(slip);
   await slip.save();
-  await audit(req, 'payslip.edit', { entity: 'Payslip', entityId: slip._id, summary: `Payslip ${slip.month} edited: net Rs ${before.net} to Rs ${slip.net}`, details: { user: slip.user, before, after: { net: slip.net, items } } });
+  await audit(req, 'payslip.edit', { entity: 'Payslip', entityId: slip._id, summary: `Payslip ${slip.month} edited: net Rs ${before.net} to Rs ${slip.net}`, details: { user: slip.user, before, after: { net: slip.net, items, deductDates: slip.deductDates } } });
   res.json({ payslip: slip });
 });
 

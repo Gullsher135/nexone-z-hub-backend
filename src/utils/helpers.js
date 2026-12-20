@@ -55,6 +55,8 @@ export const clientIp = (req) => {
 };
 
 export const csvEscape = (v) => {
-  const s = v === null || v === undefined ? '' : String(v);
+  let s = v === null || v === undefined ? '' : String(v);
+  // A cell that starts with = @ (or + / - followed by something that is not a plain number) would run as a formula in Excel.
+  if (/^[=@\t\r]|^[+-](?![\d.,\s()+-]*$)/.test(s)) s = `'${s}`;
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };

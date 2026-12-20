@@ -1002,7 +1002,7 @@ async function manageCourse(req) {
 }
 
 async function assertBatchNameFree(courseId, name, exceptId) {
-  const clash = await Batch.findOne({ courseId, name: String(name).trim() }).select('_id');
+  const clash = await Batch.findOne({ courseId, name: String(name).trim() }).collation({ locale: 'en', strength: 2 }).select('_id'); // "Morning" and "morning" are the same name
   if (clash && sid(clash._id) !== sid(exceptId)) throw new HttpError(409, 'This course already has a batch with this name');
 }
 

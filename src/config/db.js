@@ -19,4 +19,15 @@ export async function connectDB() {
   } catch {
     /* index already gone, or collection does not exist yet */
   }
+  // Letters: the old plain unique index on `code` allowed only one letter without a code (so only one warning ever). The new partial index replaces it.
+  try {
+    const letters = mongoose.connection.collection('letters');
+    const old = (await letters.indexes()).find((i) => i.name === 'code_1' && !i.partialFilterExpression);
+    if (old) {
+      await letters.dropIndex('code_1');
+      console.log('Dropped old letters code index');
+    }
+  } catch {
+    /* collection does not exist yet */
+  }
 }

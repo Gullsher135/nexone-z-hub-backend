@@ -53,7 +53,10 @@ const payslipSchema = new Schema(
     paidDays: Number,
     absentDays: Number,
     perDay: Number,
-    absentDeduction: Number,
+    absentDeduction: Number, // money taken for the absent days the admin chose (never automatic)
+    absentDetails: [{ _id: false, date: String, reason: { type: String, enum: ['no-leave', 'rejected'] } }], // unexcused days flagged by the system
+    holdDates: [String], // missing days that sit inside a leave request nobody has decided yet
+    deductDates: [String], // flagged days the admin ticked for deduction
     periodFrom: String, // the days this slip covers (YYYY-MM-DD)
     periodTo: String,
     notEmployedDays: Number, // working days of the period before the person started (or after the internship ended)

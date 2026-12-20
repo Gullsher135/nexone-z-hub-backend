@@ -131,3 +131,15 @@ No video needed. A lesson of type **Class note** has the class date, a short "wh
 
 ## Tests
 `npm test` runs the unit tests. For the end-to-end tests start any MongoDB and run `TEST_MONGODB_URI=mongodb://127.0.0.1:27017 npm test`. `node tests/fuzz.mjs` (same variable) sends malformed input to every route and lists any 500.
+
+## Payroll: absent days are never deducted automatically
+
+When payroll is generated the system only **flags** working days where the person has no attendance and no approved leave:
+
+- a day inside an **approved** leave is never flagged;
+- a day inside a leave that is **still pending** is put on hold (decide the leave first, then refresh the draft);
+- a day with **no leave request**, or a day inside a **rejected** leave that the person took anyway, is flagged (with that reason).
+
+Nothing is deducted until the admin opens **Adjust** on the draft payslip and ticks the days that should cost money. Each ticked day costs
+`base / working days`. Ticked days survive "Refresh drafts"; paid payslips are locked. The part-month rule for people who joined (or whose
+internship ended) inside the period is separate and unchanged.

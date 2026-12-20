@@ -11,7 +11,7 @@ export const SEVERITY = ['notice', 'warning', 'final'];
 const letterSchema = new Schema(
   {
     refNo: { type: String, unique: true, index: true },
-    code: { type: String, unique: true, index: true }, // printed and QR-verifiable (not used for warnings)
+    code: { type: String }, // printed and QR-verifiable (not used for warnings); uniqueness is a partial index below
     type: { type: String, enum: LETTER_TYPES, required: true, index: true },
     user: ref('User', { required: true, index: true }),
     // Name and role as they were on the day of issue, so the letter never changes later.
@@ -38,5 +38,9 @@ const letterSchema = new Schema(
   },
   { timestamps: true }
 );
+
+// Warnings have no printed code. A plain unique index treats every missing code as the same value, so only ONE warning could ever be issued.
+// This index only applies to letters that really have a code.
+letterSchema.index({ code: 1 }, { unique: true, name: 'code_verify_1', partialFilterExpression: { code: { $type: 'string' } } });
 
 export const Letter = mongoose.model('Letter', letterSchema);

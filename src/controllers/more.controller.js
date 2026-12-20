@@ -16,9 +16,16 @@ const rx = (q) => new RegExp(clean(q, 60).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 export const library = asyncHandler(async (req, res) => {
   const q = clean(req.query.q, 60);
   if (q.length < 2) return res.json({ rows: [] });
-  const ids = req.user.role === 'student' ? await Enrollment.find({ student: req.user._id }).distinct('course') : null;
+  // Students search the published courses they are enrolled in; teachers and staff only the courses they teach; the admin everything.
+  let scope = {};
+  if (req.user.role === 'student') {
+    const ids = await Enrollment.find({ student: req.user._id }).distinct('course');
+    scope = { _id: { $in: ids }, status: 'published' };
+  } else if (req.user.role !== 'admin') {
+    scope = { instructors: req.user._id };
+  }
   const r = rx(q);
-  const courses = await Course.find(ids ? { _id: { $in: ids } } : {}).select('title sections').lean();
+  const courses = await Course.find(scope).select('title sections').lean();
   const rows = courses.flatMap((c) => c.sections.flatMap((s) => s.lessons.filter((l) => r.test(l.title) || r.test(l.content || '')).map((l) => ({ course: c._id, courseTitle: c.title, section: s.title, title: l.title }))));
   res.json({ rows: rows.slice(0, 40) });
 });
@@ -47,13 +54,17 @@ export const kbAsk = asyncHandler(async (req, res) => {
 });
 
 // Everything except secrets, as one JSON file. Manual, because free hosting has no disk for automatic backups.
-const secret = /pass|token|secret|vapid|subscription|endpoint|auth|p256dh|key/i;
+// Only real secrets are removed from a backup. (The old pattern also matched `author`, so who wrote a notice was lost.)
+const secret = /^(password\w*|\w*password|passwordhash|hash|auth|p256dh|endpoint|keys|vapid\w*|\w*secret\w*|\w*token\w*|officesynckey|subscription)$/i;
 const strip = (v) => (Array.isArray(v) ? v.map(strip) : v && typeof v === 'object' && !(v instanceof Date) && !v._bsontype ? Object.fromEntries(Object.entries(v).filter(([k]) => !secret.test(k)).map(([k, x]) => [k, strip(x)])) : v);
 export const backup = asyncHandler(async (req, res) => {
   const out = {};
   for (const { name } of await mongoose.connection.db.listCollections().toArray()) {
-    if (/^(auditlogs|sessions|devices|pushsubscriptions|aicaches|homeworksents)$/i.test(name)) continue;
-    out[name] = strip(await mongoose.connection.db.collection(name).find().limit(20000).toArray());
+    if (/^(sessions|devices|pushsubscriptions|aicaches|homeworksents)$/i.test(name)) continue;
+    // Uploaded files are stored as raw bytes in this collection. Dumping them into one JSON string used ~500 MB of memory for 50 MB
+    // of files, so the backup keeps the file records (name, owner, size) and leaves the bytes out.
+    const projection = /^storedfiles$/i.test(name) ? { data: 0, content: 0, bytes: 0, buffer: 0 } : undefined;
+    out[name] = strip(await mongoose.connection.db.collection(name).find({}, { projection }).limit(20000).toArray());
   }
   res.setHeader('Content-Disposition', `attachment; filename="nexonez-backup-${dateKey()}.json"`);
   res.json(out);

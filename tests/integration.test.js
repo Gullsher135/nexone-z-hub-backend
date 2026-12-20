@@ -215,6 +215,83 @@ test('learn: parallel quiz submits, null grade, class notes, AI quiz', { skip },
   assert.equal((await call('POST', `/lms/courses/${course._id}/ai-quiz`, { lessonId: lesson._id, count: 5 })).s, 503);
 });
 
+test('payroll: absent days are flagged, the admin decides what is deducted', { skip }, async () => {
+  const Leave = (await import('../src/models/Leave.js')).Leave;
+  const u = (await call('POST', '/users', { role: 'employee', name: 'Flagged Person', joiningDate: '2026-01-01', password: 'pass12345' })).j.user;
+  assert.equal((await call('PUT', `/pay/salaries/${u._id}`, { base: 30000 })).s, 200);
+  const mkLeave = (date, status) => Leave.create({ user: u._id, type: 'casual', fromDate: date, toDate: date, reason: 'test', status });
+  await mkLeave('2026-11-10', 'approved'); // excused
+  await mkLeave('2026-11-11', 'pending'); // waits for a decision
+  await mkLeave('2026-11-12', 'rejected'); // refused but the person stayed away
+  assert.equal((await call('POST', '/pay/payroll/generate', { month: '2026-11' })).s, 200);
+  let slip = (await call('GET', '/pay/payroll?month=2026-11')).j.items.find((x) => x.user.name === 'Flagged Person');
+  const dates = slip.absentDetails.map((d) => d.date);
+  assert.ok(!dates.includes('2026-11-10'), 'approved leave is never flagged');
+  assert.ok(!dates.includes('2026-11-11'), 'a pending leave is not flagged yet');
+  assert.ok(slip.holdDates.includes('2026-11-11'));
+  assert.equal(slip.absentDetails.find((d) => d.date === '2026-11-12').reason, 'rejected');
+  assert.equal(slip.absentDetails.find((d) => d.date !== '2026-11-12').reason, 'no-leave');
+  assert.equal(slip.absentDeduction, 0, 'nothing is deducted automatically');
+  assert.equal(slip.net, 30000);
+  // the admin ticks one day
+  const bad = await call('PATCH', `/pay/payslips/${slip._id}`, { items: [], deductDates: ['2026-11-10'] });
+  assert.equal(bad.s, 400, 'only flagged days can be ticked');
+  const ok = await call('PATCH', `/pay/payslips/${slip._id}`, { items: [], deductDates: ['2026-11-12'] });
+  assert.equal(ok.s, 200);
+  const perDay = Math.round(30000 / slip.workingDays);
+  assert.equal(ok.j.payslip.absentDeduction, perDay);
+  assert.equal(ok.j.payslip.net, 30000 - perDay);
+  // refreshing the draft keeps the admin's choice
+  await call('POST', '/pay/payroll/generate', { month: '2026-11' });
+  slip = (await call('GET', '/pay/payroll?month=2026-11')).j.items.find((x) => x.user.name === 'Flagged Person');
+  assert.deepEqual(slip.deductDates, ['2026-11-12']);
+  assert.equal(slip.net, 30000 - perDay);
+  // un-tick it again
+  const cleared = await call('PATCH', `/pay/payslips/${slip._id}`, { items: [], deductDates: [] });
+  assert.equal(cleared.j.payslip.net, 30000);
+  // paid slips are locked
+  assert.equal((await call('POST', `/pay/payslips/${slip._id}/pay`, { method: 'cash' })).s, 200);
+  assert.equal((await call('PATCH', `/pay/payslips/${slip._id}`, { items: [], deductDates: ['2026-11-12'] })).s, 409);
+});
+
+test('letters: many warnings can be issued, not just one', { skip }, async () => {
+  const a = (await call('POST', '/users', { role: 'employee', name: 'Warn A', password: 'pass12345' })).j.user;
+  const b = (await call('POST', '/users', { role: 'employee', name: 'Warn B', password: 'pass12345' })).j.user;
+  const body = (u) => ({ type: 'warning', userId: u._id, severity: 'warning', subject: 'Attendance', reason: 'Late several times this month, please improve.' });
+  for (const u of [a, b, a]) assert.equal((await call('POST', '/docs/letters', body(u))).s, 201);
+});
+
+test('login limiter: successful sign-ins never lock a shared WiFi out; CORS refusal is a 403', { skip }, async () => {
+  const u = (await call('POST', '/users', { role: 'student', name: 'Shared Wifi', password: 'pass12345' })).j.user;
+  const codes = [];
+  for (let i = 0; i < 40; i += 1) codes.push((await call('POST', '/auth/login', { email: u.email, password: 'pass12345' }, null)).s);
+  assert.ok(codes.every((c) => c === 200), `statuses: ${[...new Set(codes)]}`);
+  const r = await call('GET', '/health', undefined, null, { Origin: 'https://evil.example' });
+  assert.equal(r.s, 403);
+});
+
+test('backup keeps authors and no secrets; library is limited to what a person may open; batch names ignore case; deleting is audited', { skip }, async () => {
+  const emp = (await call('POST', '/users', { role: 'employee', name: 'Lib Emp', password: 'pass12345' })).j.user;
+  tok.libemp = (await call('POST', '/auth/login', { email: emp.email, password: 'pass12345' }, null)).j.token;
+  await call('POST', '/crew/notices', { title: 'Backup notice', body: 'x', audience: 'everyone' });
+  const bk = await call('GET', '/more/backup');
+  assert.equal(bk.s, 200);
+  const notice = bk.j.notices.find((n) => n.title === 'Backup notice');
+  assert.ok(notice && notice.author, 'who wrote a notice survives the backup');
+  assert.ok(!JSON.stringify(bk.j.users).includes('$2'), 'no password hashes in a backup');
+  assert.ok(Array.isArray(bk.j.auditlogs), 'the audit trail is part of the backup');
+  const course = (await call('POST', '/lms/courses', { title: 'Library Course' })).j.course;
+  await call('PUT', `/lms/courses/${course._id}/curriculum`, { sections: [{ title: 'S', lessons: [{ title: 'L', type: 'reading', content: 'ZEBRAWORD secret lesson' }] }] });
+  assert.equal((await call('GET', '/more/library?q=ZEBRAWORD')).j.rows.length, 1, 'admin finds it');
+  assert.equal((await call('GET', '/more/library?q=ZEBRAWORD', undefined, 'libemp')).j.rows.length, 0, 'staff who do not teach it do not');
+  assert.equal((await call('POST', `/lms/courses/${course._id}/batches`, { name: 'Morning' })).s, 201);
+  assert.equal((await call('POST', `/lms/courses/${course._id}/batches`, { name: 'morning' })).s, 409);
+  const gone = (await call('POST', '/users', { role: 'student', name: 'To Delete', password: 'pass12345' })).j.user;
+  assert.equal((await call('DELETE', `/users/${gone._id}`)).s, 200);
+  const au = await call('GET', '/audit?action=user.delete');
+  assert.ok(au.j.items.some((i) => /To Delete/.test(i.summary)), 'permanent deletion is written to the audit log');
+});
+
 test('teardown', { skip }, async () => {
   await mongoose.connection.dropDatabase();
   await mongoose.disconnect();

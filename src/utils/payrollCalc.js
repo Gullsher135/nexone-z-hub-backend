@@ -30,9 +30,13 @@ export function workingDaysOf(period, settings) {
 /**
  * Salary of one person for one period.
  * Returns null when there is nothing to pay (they had not started yet, had already left, or the first part-period is skipped).
- * covered = dates where the person was present, late, or on approved leave.
+ * covered  = dates where the person was present, late, or on approved leave.
+ * held     = dates inside a leave request that has not been decided yet (never flagged until the admin decides).
+ * rejected = dates inside a rejected leave request (the person stayed away although the leave was refused).
+ * deductDates = the absent days the ADMIN chose to deduct. Nothing is deducted by itself: the system only flags the
+ *   days that are unexcused (no attendance, no approved leave, no pending leave). Anything the admin does not tick is free.
  */
-export function computePayroll({ user, profile, month, settings, covered, today }) {
+export function computePayroll({ user, profile, month, settings, covered, today, held = new Set(), rejected = new Set(), deductDates = [] }) {
   const rules = settings.payroll || {};
   const period = periodFor(month, rules.cycleDay);
   const working = workingDaysOf(period, settings);
@@ -52,7 +56,12 @@ export function computePayroll({ user, profile, month, settings, covered, today 
   const charged = startedInside && mode === 'full' ? notEmployed.filter((d) => d >= start) : notEmployed;
 
   const counted = paidWorking.filter((d) => d <= today);
-  const absent = counted.filter((d) => !covered.has(d)).length;
+  const missing = counted.filter((d) => !covered.has(d));
+  const hold = missing.filter((d) => held.has(d));
+  const flagged = missing.filter((d) => !held.has(d));
+  const absentDetails = flagged.map((date) => ({ date, reason: rejected.has(date) ? 'rejected' : 'no-leave' }));
+  // Only days the admin ticked (and that are still flagged) cost money.
+  const chosen = [...new Set((Array.isArray(deductDates) ? deductDates : []).filter((d) => flagged.includes(d)))].sort();
 
   const allowTotal = (profile.allowances || []).reduce((s, a) => s + (Number(a.amount) || 0), 0);
   const perDay = working.length ? profile.base / working.length : 0;
@@ -62,10 +71,13 @@ export function computePayroll({ user, profile, month, settings, covered, today 
     base: profile.base,
     allowances: (profile.allowances || []).map((a) => ({ label: a.label, amount: a.amount })),
     workingDays: working.length,
-    paidDays: counted.length - absent,
-    absentDays: absent,
+    paidDays: counted.length - missing.length,
+    absentDays: flagged.length, // flagged as unexcused; NOT deducted unless listed in deductDates
+    absentDetails,
+    holdDates: hold,
+    deductDates: chosen,
     perDay: Math.round(perDay),
-    absentDeduction: Math.round(perDay * absent),
+    absentDeduction: Math.round(perDay * chosen.length),
     notEmployedDays: charged.length,
     notEmployedDeduction: Math.round(perDayFull * charged.length),
     firstPeriod: startedInside,

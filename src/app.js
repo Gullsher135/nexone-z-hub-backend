@@ -18,7 +18,7 @@ export function createApp() {
       origin(origin, cb) {
         // allow tools without an Origin header (curl, health checks) and listed frontends
         if (!origin || env.clientUrls.includes(origin)) return cb(null, true);
-        return cb(new Error(`Origin not allowed by CORS: ${origin}`));
+        return cb(Object.assign(new Error(`Origin not allowed by CORS: ${origin}`), { status: 403 }));
       },
       credentials: true,
     })
