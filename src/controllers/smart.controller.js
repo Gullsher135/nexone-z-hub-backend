@@ -23,11 +23,14 @@ const DAILY_LIMIT = 15;
 // Counts one AI use for this person today; refuses when the daily allowance is spent.
 export async function useAiAllowance(req) {
   if (!process.env.GEMINI_API_KEY) throw new HttpError(503, 'AI is not set up yet. Add GEMINI_API_KEY on the server.');
-  const use = await Cache.findOneAndUpdate({ key: `use:${req.user._id}:${dateKey()}` }, { $inc: { n: 1 } }, { upsert: true, new: true });
+  const key = `use:${req.user._id}:${dateKey()}`;
+  const use = await Cache.findOneAndUpdate({ key }, { $inc: { n: 1 } }, { upsert: true, new: true });
   if (use.n > (req.user.role === 'student' ? DAILY_LIMIT : DAILY_LIMIT * 4)) throw new HttpError(429, 'Your AI limit for today is used up. Try again tomorrow.');
+  // Returned so a caller can give the use back when the AI itself failed (the person got nothing for it).
+  return () => Cache.updateOne({ key, n: { $gt: 0 } }, { $inc: { n: -1 } }).catch(() => {});
 }
 export async function ai(req, prompt) {
-  await useAiAllowance(req);
+  const refund = await useAiAllowance(req);
   const lang = { roman: 'Reply in Roman Urdu.', urdu: 'Reply in Urdu script.' }[req.headers['x-lang']];
   if (lang) prompt = `${lang}\n${prompt}`;
   const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'}:generateContent`, {
@@ -37,7 +40,10 @@ export async function ai(req, prompt) {
     body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
   }).catch(() => null);
   const text = r?.ok ? ((await r.json()).candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('').trim() : '';
-  if (!text) throw new HttpError(502, r?.status === 429 ? 'Free AI limit reached. Try again later.' : 'AI could not answer. Please try again.');
+  if (!text) {
+    await refund();
+    throw new HttpError(502, r?.status === 429 ? 'Free AI limit reached. Try again later.' : 'AI could not answer. Please try again.');
+  }
   return text;
 }
 const clean = (v, n) => String(v || '').trim().slice(0, n);
@@ -49,11 +55,12 @@ export const getPlan = asyncHandler(async (req, res) => {
   if (plan && req.user.role === 'student') {
     const latest = new Map((await QuizAttempt.find({ student: req.user._id, status: 'graded', submittedAt: { $gt: new Date(Date.now() - 30 * 864e5) } }).sort('submittedAt').lean()).map((t) => [String(t.quiz), t]));
     const weak = [...latest.values()].filter((t) => t.maxScore && t.score / t.maxScore < 0.6).map((t) => t.quiz);
+    let added = false;
     for (const q of await Quiz.find({ _id: { $in: weak } }).select('title').lean()) {
       const text = `Revise weak quiz topic: ${q.title}`;
-      if (!plan.steps.some((s) => s.text === text)) plan.steps.push({ text, done: false });
+      if (!plan.steps.some((s) => s.text === text)) { plan.steps.push({ text, done: false }); added = true; }
     }
-    await plan.save();
+    if (added) await plan.save(); // a plain read must not write to the database every time
   }
   res.json({ plan });
 });

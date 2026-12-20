@@ -92,7 +92,13 @@ async function doPunch(req, action) {
     record.checkInMethod = method;
     if (location) record.checkInLocation = location;
     Object.assign(record, calcAttendance(user, now, null));
-    await record.save();
+    try {
+      await record.save();
+    } catch (err) {
+      // Two taps at once: the second one hits the one-record-per-day rule. Answer it like any other repeat check-in.
+      if (err?.code === 11000) throw new HttpError(409, 'You already checked in today.');
+      throw err;
+    }
     return { record, message: `Checked in at ${timeKey(now)}` };
   }
 

@@ -74,7 +74,7 @@ export const generateFromLesson = asyncHandler(async (req, res) => {
   }
   if (!text && !parts.length) throw new HttpError(400, 'These class notes have no text and no PDF or photo for the AI to read. Add a short summary of what was taught.');
 
-  await useAiAllowance(req);
+  const refund = await useAiAllowance(req);
   const title = lessons.map((l) => l.title).join(', ') || course.title;
   const prompt = quizPrompt({ count, kind, title, text, hasFiles: parts.length > 0 });
   const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'}:generateContent`, {
@@ -83,10 +83,10 @@ export const generateFromLesson = asyncHandler(async (req, res) => {
     signal: AbortSignal.timeout(45000),
     body: JSON.stringify({ contents: [{ parts: [...parts, { text: prompt }] }], generationConfig: { responseMimeType: 'application/json' } }),
   }).catch(() => null);
-  if (!r?.ok) throw new HttpError(502, r?.status === 429 ? 'Free AI limit reached. Try again later.' : 'The AI could not make questions right now. Please try again.');
+  if (!r?.ok) { await refund(); throw new HttpError(502, r?.status === 429 ? 'Free AI limit reached. Try again later.' : 'The AI could not make questions right now. Please try again.'); }
   const data = await r.json();
   const raw = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
   const questions = parseQuestions(raw, count);
-  if (!questions.length) throw new HttpError(502, 'The AI reply was not usable. Please try again.');
+  if (!questions.length) { await refund(); throw new HttpError(502, 'The AI reply was not usable. Please try again.'); }
   res.json({ questions, usedFiles: parts.length, title: `Quiz: ${title}`.slice(0, 160) });
 });
