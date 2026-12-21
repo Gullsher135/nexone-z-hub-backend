@@ -31,6 +31,7 @@ import * as more from '../controllers/more.controller.js';
 import * as people from '../controllers/people.controller.js';
 import * as smart from '../controllers/smart.controller.js';
 import * as aiQuiz from '../controllers/aiQuiz.controller.js';
+import * as practice from '../controllers/practice.controller.js';
 import { clientIp } from '../utils/helpers.js';
 
 const router = Router();
@@ -324,6 +325,7 @@ router.post('/smart/plan/step/:step', protect, smart.toggleStep);
 router.post('/smart/plan/schedule', smartLimiter, protect, smart.saveSchedule);
 router.post('/smart/help', smartLimiter, protect, smart.help);
 router.post('/smart/lesson/:course/:lesson', smartLimiter, protect, smart.lessonHelp);
+router.post('/smart/practice/:course/:lesson', smartLimiter, protect, practice.practiceQuiz);
 router.get('/smart/analysis', protect, adminOnly, smart.getAnalysis);
 router.post('/smart/analysis', smartLimiter, protect, adminOnly, smart.makeAnalysis);
 router.get('/smart/doubts', protect, extras.listDoubts);

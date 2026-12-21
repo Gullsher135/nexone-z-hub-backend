@@ -29,10 +29,10 @@ export async function useAiAllowance(req) {
   // Returned so a caller can give the use back when the AI itself failed (the person got nothing for it).
   return () => Cache.updateOne({ key, n: { $gt: 0 } }, { $inc: { n: -1 } }).catch(() => {});
 }
-export async function ai(req, prompt) {
+export async function ai(req, prompt, opts = {}) {
   const refund = await useAiAllowance(req);
   const lang = { roman: 'Reply in Roman Urdu.', urdu: 'Reply in Urdu script.' }[req.headers['x-lang']];
-  if (lang) prompt = `${lang}\n${prompt}`;
+  if (lang && !opts.json) prompt = `${lang}\n${prompt}`; // a reply that must be JSON stays in English
   const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
