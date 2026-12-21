@@ -9,7 +9,8 @@ import { StudentAttendance } from '../models/StudentAttendance.js';
 import { deleteStoredFiles } from '../utils/fileStore.js';
 import { computeProgress, progressKey, visibleFor } from '../utils/progress.js';
 import { nextSeq } from '../models/Counter.js';
-import { HttpError, asyncHandler, pick, randomPassword } from '../utils/helpers.js';
+import { HttpError, asyncHandler, pick } from '../utils/helpers.js';
+import { env } from '../config/env.js';
 import { dateKey, DATE_RE } from '../utils/time.js';
 import { withLock } from '../utils/mutex.js';
 import * as v from '../utils/validate.js';
@@ -1154,7 +1155,7 @@ export const createTeacher = asyncHandler(async (req, res) => {
   const email = v.email(b.email, 'Email');
   if (!email) throw new HttpError(400, 'Email is required: it is the teacher\'s login');
   if (await User.exists({ email })) throw new HttpError(409, 'Someone with this email already exists. If they already work here, add them with "Existing employee" instead.');
-  let password = randomPassword();
+  let password = env.defaultPassword; // same starting password as every other new login
   if (b.password !== undefined && b.password !== null && b.password !== '') {
     const pw = cleanPassword(b.password);
     if (pw.error) throw new HttpError(400, pw.error);

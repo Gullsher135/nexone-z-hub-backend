@@ -17,7 +17,7 @@ import { PushSubscription } from '../models/PushSubscription.js';
 import { DeviceToken } from '../models/DeviceToken.js';
 import { Notice } from '../models/crew.js';
 import { Assignment, Quiz } from '../models/lms.js';
-import { HttpError, asyncHandler, escapeRegex, pick, randomPassword } from '../utils/helpers.js';
+import { HttpError, asyncHandler, escapeRegex, pick } from '../utils/helpers.js';
 import { env } from '../config/env.js';
 import { cleanPassword } from '../utils/passwords.js';
 import * as v from '../utils/validate.js';
@@ -193,7 +193,8 @@ export const resetPassword = asyncHandler(async (req, res) => {
     throw new HttpError(400, 'Add the student\'s email first, then you can give them a login');
   }
 
-  let tempPassword = randomPassword();
+  // Same starting password every new login gets (nz123 unless DEFAULT_PASSWORD is set): easy to hand out, and the person must change it on first login.
+  let tempPassword = env.defaultPassword;
   if (req.body?.password !== undefined && req.body?.password !== null && req.body?.password !== '') {
     const pw = cleanPassword(req.body.password);
     if (pw.error) throw new HttpError(400, pw.error);
