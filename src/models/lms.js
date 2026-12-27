@@ -37,7 +37,6 @@ const courseSchema = new Schema(
     color: { type: Number, min: 0, max: 5, default: 0 }, // accent used on cards
     durationWeeks: { type: Number, min: 0, max: 200 },
     status: { type: String, enum: ['draft', 'published'], default: 'draft', index: true },
-    autoCertificate: { type: Boolean, default: true },
     instructors: [ref('User')],
     sections: [sectionSchema],
   },

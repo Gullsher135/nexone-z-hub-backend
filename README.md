@@ -143,3 +143,7 @@ When payroll is generated the system only **flags** working days where the perso
 Nothing is deducted until the admin opens **Adjust** on the draft payslip and ticks the days that should cost money. Each ticked day costs
 `base / working days`. Ticked days survive "Refresh drafts"; paid payslips are locked. The part-month rule for people who joined (or whose
 internship ended) inside the period is separate and unchanged.
+
+### How the public page looks
+
+`/p/<code>` is a small website (frontend: `src/pages/PortfolioSite.jsx` and `portfolio.css`, all styles scoped under `.pf`). It always uses the NexoneZ night palette and fonts, whichever theme the visitor uses in the app. Sections appear only when there is something to show: hero with name, headline and orb, a skills ticker, About, Records (stat tiles, courses, certificates with verify links, competitions), Work (the member's links), Journey (dated certificates and competitions) and a closing "Verified by NexoneZ" block. It works on phones, and respects "reduce motion".

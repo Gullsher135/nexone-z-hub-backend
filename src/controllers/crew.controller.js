@@ -28,7 +28,7 @@ export const home = asyncHandler(async (req, res) => {
     Notice.find({ ...audienceFor(u.role) }).sort({ pinned: -1, createdAt: -1 }).limit(5).lean(),
     Task.find({ assignee: u._id, status: { $ne: 'done' } }).sort({ dueDate: 1, createdAt: -1 }).limit(6).lean(),
     Attendance.find({ user: u._id, date: { $gte: `${month}-01`, $lte: `${month}-31` } }).select('status workMinutes').lean(),
-    Leave.find({ status: 'approved', fromDate: { $lte: today }, toDate: { $gte: today } }).populate('user', 'name').lean(),
+    Leave.find({ status: 'approved', part: { $nin: ['half', 'hours'] }, fromDate: { $lte: today }, toDate: { $gte: today } }).populate('user', 'name').lean(),
     leaveBalance(u._id, settings),
     Attendance.findOne({ user: u._id, date: today }).select('checkIn checkOut status').lean(),
   ]);

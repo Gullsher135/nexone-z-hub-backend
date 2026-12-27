@@ -9,7 +9,7 @@ import { currentQrToken, verifyQrToken } from '../utils/qr.js';
 import {
   DATE_RE, MONTH_RE, TIME_RE, addDays, currentMonth, dateFromKey, dateKey, timeKey,
 } from '../utils/time.js';
-import { calcAttendance, employedOn, holidayOn, isOffDay } from '../utils/attendanceCalc.js';
+import { isPartial, calcAttendance, employedOn, holidayOn, isOffDay } from '../utils/attendanceCalc.js';
 import { userMonthRows } from '../utils/reports.js';
 import * as v from '../utils/validate.js';
 
@@ -79,19 +79,25 @@ async function doPunch(req, action) {
   const now = new Date();
   const date = dateKey(now);
   let record = await Attendance.findOne({ user: user._id, date });
+  const leaveToday = await Leave.find({ user: user._id, status: 'approved', fromDate: { $lte: date }, toDate: { $gte: date } }).lean();
+  const partial = leaveToday.find(isPartial);
 
   let act = action;
   if (act === 'auto') act = record?.checkIn ? 'out' : 'in';
 
   if (act === 'in') {
     if (record?.checkIn) {
-      throw new HttpError(409, `You already checked in at ${timeKey(record.checkIn)}.`);
+      throw new HttpError(409, `You already checked in at ${clock12(record.checkIn)}.`);
+    }
+    // A full day of approved leave blocks check-in (not on weekly off days or holidays, which were never leave days).
+    if (!isOffDay(settings, date) && leaveToday.some((l) => !isPartial(l))) {
+      throw new HttpError(409, 'You are on approved leave today, so you cannot check in. If you came to work, ask the admin to cancel the leave.');
     }
     if (!record) record = new Attendance({ user: user._id, date });
     record.checkIn = now;
     record.checkInMethod = method;
     if (location) record.checkInLocation = location;
-    Object.assign(record, calcAttendance(user, now, null));
+    Object.assign(record, calcAttendance(user, now, null, partial));
     try {
       await record.save();
     } catch (err) {
@@ -99,12 +105,12 @@ async function doPunch(req, action) {
       if (err?.code === 11000) throw new HttpError(409, 'You already checked in today.');
       throw err;
     }
-    return { record, message: `Checked in at ${timeKey(now)}` };
+    return { record, message: `Checked in at ${clock12(now)}` };
   }
 
   if (!record?.checkIn) throw new HttpError(400, 'You have not checked in today.');
   if (record.checkOut) {
-    throw new HttpError(409, `You already checked out at ${timeKey(record.checkOut)}.`);
+    throw new HttpError(409, `You already checked out at ${clock12(record.checkOut)}.`);
   }
   if (now - record.checkIn < 2 * 60 * 1000) {
     throw new HttpError(400, 'Please wait a couple of minutes before checking out.');
@@ -112,10 +118,16 @@ async function doPunch(req, action) {
   record.checkOut = now;
   record.checkOutMethod = method;
   if (location) record.checkOutLocation = location;
-  Object.assign(record, calcAttendance(user, record.checkIn, now));
+  Object.assign(record, calcAttendance(user, record.checkIn, now, partial));
   await record.save();
-  return { record, message: `Checked out at ${timeKey(now)}` };
+  return { record, message: `Checked out at ${clock12(now)}` };
 }
+
+// The app shows times as 1:05 pm everywhere, so the messages do too (they used to say 13:05).
+const clock12 = (d) => {
+  const [h, m] = timeKey(d).split(':').map(Number);
+  return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`;
+};
 
 export const checkIn = asyncHandler(async (req, res) => res.json(await doPunch(req, 'in')));
 export const checkOut = asyncHandler(async (req, res) => res.json(await doPunch(req, 'out')));
@@ -168,7 +180,7 @@ export const board = asyncHandler(async (req, res) => {
   const ids = staff.map((u) => u._id);
   const [records, leaves] = await Promise.all([
     Attendance.find({ date, user: { $in: ids } }),
-    Leave.find({ status: 'approved', fromDate: { $lte: date }, toDate: { $gte: date }, user: { $in: ids } }),
+    Leave.find({ status: 'approved', part: { $nin: ['half', 'hours'] }, fromDate: { $lte: date }, toDate: { $gte: date }, user: { $in: ids } }),
   ]);
   const recMap = new Map(records.map((r) => [String(r.user), r]));
   const onLeave = new Set(leaves.map((l) => String(l.user)));
@@ -221,7 +233,7 @@ export const manualEntry = asyncHandler(async (req, res) => {
     record.checkOut = outDate || undefined;
     record.checkInMethod = 'manual';
     record.checkOutMethod = outDate ? 'manual' : undefined;
-    Object.assign(record, calcAttendance(user, inDate, outDate));
+    Object.assign(record, calcAttendance(user, inDate, outDate, await Leave.findOne({ user: user._id, status: 'approved', part: { $in: ['half', 'hours'] }, fromDate: date }).lean()));
   } else if (['absent', 'leave'].includes(status)) {
     record.checkIn = undefined;
     record.checkOut = undefined;

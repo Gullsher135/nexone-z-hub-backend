@@ -7,12 +7,19 @@ import { StudentAttendance } from '../models/StudentAttendance.js';
 import { snapshot } from './smart.controller.js';
 import { notifyUsers } from '../utils/push.js';
 import { addDays, dateKey } from '../utils/time.js';
+import { cleanShow, visibleFacts } from '../utils/portfolio.js';
+import { collectFacts } from './portfolio.controller.js';
 import { HttpError, asyncHandler } from '../utils/helpers.js';
 
 const { Schema } = mongoose;
 const ref = { type: Schema.Types.ObjectId, ref: 'User' };
 const ParentLink = mongoose.model('ParentLink', new Schema({ student: ref, hash: { type: String, unique: true }, expires: { type: Date, expires: 0 } }));
-const Profile = mongoose.model('PublicProfile', new Schema({ user: { ...ref, unique: true }, slug: { type: String, unique: true }, on: Boolean, headline: String, bio: String, skills: [String], links: [String] }));
+const Profile = mongoose.model('PublicProfile', new Schema({
+  user: { ...ref, unique: true }, slug: { type: String, unique: true }, on: Boolean, headline: String, bio: String, skills: [String], links: [String],
+  show: { type: Object, default: {} }, // which parts of the person's NexoneZ records may be shown (all off unless the person ticks them)
+  indexable: { type: Boolean, default: false }, // may search engines list the page
+  blocked: { type: Boolean, default: false }, blockedReason: String, blockedAt: Date, blockedBy: ref, // an admin can turn a public page off
+}, { timestamps: true }));
 const Sent = mongoose.model('BriefingSent', new Schema({ key: { type: String, unique: true }, at: { type: Date, default: Date.now, expires: 3 * 864e5 } }));
 const clean = (v, n) => String(v || '').trim().slice(0, n);
 const hash = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
@@ -44,14 +51,17 @@ export const myProfile = asyncHandler(async (req, res) => res.json({ profile: aw
 export const saveProfile = asyncHandler(async (req, res) => {
   const slug = (await Profile.findOne({ user: req.user._id }).select('slug').lean())?.slug || crypto.randomBytes(6).toString('hex');
   const list = (v, n, f) => (Array.isArray(v) ? v : []).map((x) => f(clean(x, 300))).filter(Boolean).slice(0, n);
-  const profile = await Profile.findOneAndUpdate({ user: req.user._id }, { slug, on: req.body.on === true, headline: clean(req.body.headline, 120), bio: clean(req.body.bio, 600), skills: list(req.body.skills, 15, (x) => x.slice(0, 40)), links: list(req.body.links, 6, url) }, { upsert: true, new: true });
-  res.json({ profile });
+  const links = list(req.body.links, 6, url);
+  const asked = (Array.isArray(req.body.links) ? req.body.links : []).map((x) => clean(x, 300)).filter(Boolean).length;
+  const profile = await Profile.findOneAndUpdate({ user: req.user._id }, { slug, on: req.body.on === true, headline: clean(req.body.headline, 120), bio: clean(req.body.bio, 600), skills: list(req.body.skills, 15, (x) => x.slice(0, 40)), links, show: cleanShow(req.body.show), indexable: req.body.indexable === true }, { upsert: true, new: true });
+  res.json({ profile, ignored: Math.max(0, asked - links.length) }); // `ignored` = links that were not kept (not a web address, or more than 6)
 });
 export const portfolio = asyncHandler(async (req, res) => {
   const p = await Profile.findOne({ slug: String(req.params.slug), on: true }).lean();
-  const u = p && await User.findOne({ _id: p.user, isActive: true }).select('name role').lean();
+  const u = p && !p.blocked && await User.findOne({ _id: p.user, isActive: true }).select('name role').lean();
   if (!u) throw new HttpError(404, 'Profile not found');
-  res.json({ name: u.name, role: u.role, headline: p.headline, bio: p.bio, skills: p.skills, links: p.links });
+  const academics = Object.values(cleanShow(p.show)).some(Boolean) ? visibleFacts(await collectFacts({ _id: p.user, role: u.role }), p.show) : {};
+  res.json({ name: u.name, role: u.role, headline: p.headline, bio: p.bio, skills: p.skills, links: p.links, academics, indexable: p.indexable === true });
 });
 
 // Word-triple overlap between hand-in notes of one assignment. A hint for the teacher, not proof.

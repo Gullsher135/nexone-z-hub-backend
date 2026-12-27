@@ -258,6 +258,8 @@ async function coveredDays(user, period) {
   const held = new Set();
   const rejected = new Set();
   leaves.forEach((l) => {
+    // An approved half day or a few hours does not excuse a day with no attendance at all.
+    if (l.status === 'approved' && ['half', 'hours'].includes(l.part)) return;
     const target = l.status === 'pending' ? held : l.status === 'rejected' ? rejected : covered; // no status (old data) counts as approved
     datesBetween(l.fromDate < period.from ? period.from : l.fromDate, l.toDate > period.to ? period.to : l.toDate).forEach((d) => target.add(d));
   });

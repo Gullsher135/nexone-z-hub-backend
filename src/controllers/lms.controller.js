@@ -23,7 +23,17 @@ const sid = (v) => String(v?._id || v);
 const LESSON_TYPES = ['video', 'reading', 'link', 'file', 'class'];
 const lessonIds = (course) => course.sections.flatMap((s) => s.lessons.map((l) => sid(l._id)));
 const percent = (done, total) => (total ? Math.round((done / total) * 100) : 0);
-const COURSE_FIELDS = ['title', 'category', 'level', 'summary', 'description', 'color', 'durationWeeks', 'autoCertificate'];
+// A lesson link is opened with one click, so only web addresses (or a path inside this site) are allowed. "javascript:" and similar would run code in the viewer's session.
+function lessonUrl(u, where) {
+  if (!u) return '';
+  if (/^\/(?!\/)/.test(u)) return u;
+  let ok = false;
+  try { ok = /^https?:$/.test(new URL(u).protocol); } catch { ok = false; }
+  if (!ok) throw new HttpError(400, `${where}: the link must start with http:// or https://`);
+  return u;
+}
+
+const COURSE_FIELDS = ['title', 'category', 'level', 'summary', 'description', 'color', 'durationWeeks'];
 function checkCourseFields(d) {
   if (d.title !== undefined) d.title = v.text(d.title, 'Course title', { required: true, max: 160 });
   if (d.category !== undefined) d.category = v.text(d.category, 'Category', { max: 60 }) ?? '';
@@ -32,7 +42,6 @@ function checkCourseFields(d) {
   if (d.level !== undefined && !['beginner', 'intermediate', 'advanced'].includes(d.level)) throw new HttpError(400, 'Level must be beginner, intermediate or advanced');
   if (d.color !== undefined) d.color = v.number(d.color, 'Colour', { min: 0, max: 5, int: true });
   if (d.durationWeeks !== undefined && d.durationWeeks !== null && d.durationWeeks !== '') d.durationWeeks = v.number(d.durationWeeks, 'Duration', { min: 0, max: 200 }); else delete d.durationWeeks;
-  if (d.autoCertificate !== undefined) d.autoCertificate = d.autoCertificate === true;
   return d;
 }
 
@@ -196,8 +205,7 @@ export const getCourse = asyncHandler(async (req, res) => {
 export const updateCourse = asyncHandler(async (req, res) => {
   const { course } = await access(req);
   if (!canManage(req.user, course)) throw new HttpError(403, 'Not allowed');
-  // Certificates are the admin's call: a teacher cannot switch automatic certificates on or off.
-  Object.assign(course, checkCourseFields(pick(req.body, isAdmin(req.user) ? COURSE_FIELDS : COURSE_FIELDS.filter((f) => f !== 'autoCertificate'))));
+  Object.assign(course, checkCourseFields(pick(req.body, COURSE_FIELDS)));
   if (req.body.status && ['draft', 'published'].includes(req.body.status)) course.status = req.body.status;
   if (isAdmin(req.user) && Array.isArray(req.body.instructors)) course.instructors = await onlyTeachers(req.body.instructors, course.instructors);
   await course.save();
@@ -228,7 +236,7 @@ export const saveCurriculum = asyncHandler(async (req, res) => {
           title: v.text(l.title, `Lesson ${li + 1} of section ${si + 1} title`, { required: true, max: 160 }),
           type,
           content: v.text(l.content, 'Lesson text', { max: 20000 }) ?? '',
-          url: v.text(l.url, 'Lesson link', { max: 600 }) ?? '',
+          url: lessonUrl(v.text(l.url, 'Lesson link', { max: 600 }) ?? '', `Lesson ${li + 1} of section ${si + 1}`),
           ...(l.durationMin !== undefined && l.durationMin !== null && l.durationMin !== '' ? { durationMin: v.number(l.durationMin, 'Lesson duration', { min: 0, max: 1000 }) } : {}),
           ...(type === 'class' ? {
             classDate: v.date(l.classDate, 'Class date', { required: false, pastDays: 365 * 5, futureDays: 365 }),
@@ -349,10 +357,9 @@ export const setProgress = asyncHandler(async (req, res) => {
   done ? set.add(String(lessonId)) : set.delete(String(lessonId));
   enrollment.completedLessons = [...set];
   enrollment.lastLesson = lessonId;
-  const complete = all.length > 0 && all.every((l) => set.has(l));
-  enrollment.completedAt = complete ? enrollment.completedAt || new Date() : undefined;
+  // Ticking lessons only records what the student studied. The course is marked completed, and the certificate is issued,
+  // only when the admin issues it (issueManual). Never automatically.
   await enrollment.save();
-  if (complete && course.autoCertificate) await issueCertificate(enrollment);
   const overall = (await computeProgress([{ course, enrollment, student: req.user }])).get(progressKey(course, req.user))?.overall ?? 0;
   res.json({ progress: overall, lessons: { done: set.size, total: all.length, percent: percent(set.size, all.length) }, completedAt: enrollment.completedAt, certificate: enrollment.certificate?.code ? enrollment.certificate : undefined });
 });
@@ -1198,4 +1205,15 @@ export const myBatches = asyncHandler(async (req, res) => {
   if (req.query.isActive === 'true' || req.query.isActive === 'false') filter.isActive = req.query.isActive === 'true';
   const items = await Batch.find(filter).sort({ createdAt: -1 }).lean();
   res.json({ items });
+});
+
+// Admin takes a certificate back, e.g. one the old automatic button created. Lesson ticks are kept.
+export const revokeCertificate = asyncHandler(async (req, res) => {
+  const e = mongoose.isValidObjectId(req.params.id) && mongoose.isValidObjectId(req.params.studentId)
+    && await Enrollment.findOne({ course: req.params.id, student: req.params.studentId });
+  if (!e || (!e.certificate?.code && !e.completedAt)) throw new HttpError(404, 'This student has no certificate or completion for this course');
+  const code = e.certificate?.code;
+  await Enrollment.updateOne({ _id: e._id }, { $unset: { certificate: '', completedAt: '' } });
+  await audit(req, 'certificate.revoke', { entity: 'Enrollment', entityId: e._id, summary: code ? `Course certificate ${code} taken back` : 'Course completion removed', details: { course: e.course, student: e.student, code } });
+  res.json({ revoked: code || null });
 });

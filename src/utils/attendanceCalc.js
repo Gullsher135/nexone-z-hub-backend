@@ -4,10 +4,26 @@ import {
 
 const DEFAULT_SHIFT = { start: '09:00', end: '18:00', graceMinutes: 15 };
 
-export function calcAttendance(user, checkIn, checkOut) {
+export const isPartial = (l) => l?.part === 'half' || l?.part === 'hours';
+
+// Approved half-day or hourly leave at the start or end of the shift moves the expected entry or exit time.
+function adjustedShift(start, end, leave) {
+  if (leave?.part === 'half') {
+    const mid = Math.round((start + end) / 2);
+    return leave.half === 'first' ? [mid, end] : [start, mid];
+  }
+  if (leave?.part === 'hours') {
+    const from = hhmmToMinutes(leave.startTime);
+    const to = hhmmToMinutes(leave.endTime);
+    if (from <= start) return [to, end];
+    if (to >= end) return [start, from];
+  }
+  return [start, end];
+}
+
+export function calcAttendance(user, checkIn, checkOut, leave) {
   const shift = { ...DEFAULT_SHIFT, ...(user.shift?.toObject?.() || user.shift || {}) };
-  const start = hhmmToMinutes(shift.start);
-  const end = hhmmToMinutes(shift.end);
+  const [start, end] = adjustedShift(hhmmToMinutes(shift.start), hhmmToMinutes(shift.end), leave);
   const grace = shift.graceMinutes ?? 15;
 
   const inMin = minutesOfDay(checkIn);
@@ -50,7 +66,7 @@ export function workingDaysFor(user, from, to, settings) {
 export function leaveDaySet(leaves, userId) {
   const set = new Set();
   leaves
-    .filter((l) => String(l.user) === String(userId))
+    .filter((l) => String(l.user) === String(userId) && !isPartial(l))
     .forEach((l) => datesBetween(l.fromDate, l.toDate).forEach((d) => set.add(d)));
   return set;
 }

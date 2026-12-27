@@ -8,6 +8,16 @@ const leaveSchema = new mongoose.Schema(
     fromDate: { type: String, required: true, match: DATE_RE },
     toDate: { type: String, required: true, match: DATE_RE },
     reason: { type: String, required: true, trim: true },
+    // part of one day: half = first or second half of the shift, hours = startTime to endTime
+    part: { type: String, enum: ['full', 'half', 'hours'], default: 'full' },
+    half: { type: String, enum: ['first', 'second'] },
+    startTime: String,
+    endTime: String,
+    fraction: { type: Number, default: 1 }, // share of a working day, counted against the quota
+    // first step, only when the person has a leave manager; the admin still gives the final answer
+    manager: { type: mongoose.Schema.Types.ObjectId, ref: 'User', index: true },
+    managerStatus: { type: String, enum: ['pending', 'approved', 'rejected'] },
+    managerNote: { type: String, trim: true },
     status: {
       type: String,
       enum: ['pending', 'approved', 'rejected'],

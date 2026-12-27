@@ -29,6 +29,7 @@ import * as extras from '../controllers/extras.controller.js';
 import * as assist from '../controllers/assist.controller.js';
 import * as more from '../controllers/more.controller.js';
 import * as people from '../controllers/people.controller.js';
+import * as portfolio from '../controllers/portfolio.controller.js';
 import * as smart from '../controllers/smart.controller.js';
 import * as aiQuiz from '../controllers/aiQuiz.controller.js';
 import * as practice from '../controllers/practice.controller.js';
@@ -137,6 +138,10 @@ router.post('/leaves', protect, staffOnly, leaves.createLeave);
 router.get('/leaves/me', protect, staffOnly, leaves.myLeaves);
 router.delete('/leaves/:id', protect, staffOnly, leaves.cancelLeave);
 router.get('/leaves', protect, adminOnly, leaves.listLeaves);
+router.get('/leaves/team', protect, staffOnly, leaves.teamLeaves);
+router.patch('/leaves/:id/manager', protect, staffOnly, leaves.managerReview);
+router.get('/leaves/managers', protect, adminOnly, leaves.managerList);
+router.put('/leaves/managers/:userId', protect, adminOnly, leaves.setManager);
 router.patch('/leaves/:id/review', protect, adminOnly, leaves.reviewLeave);
 
 // ---- reports ----
@@ -189,6 +194,7 @@ router.post('/lms/courses/:id/batches/:batchId/students', protect, teachRoles, l
 router.post('/lms/courses/:id/enroll', protect, teachRoles, lms.enroll);
 router.delete('/lms/courses/:id/enroll/:studentId', protect, teachRoles, lms.unenroll);
 router.post('/lms/courses/:id/enroll/:studentId/certificate', protect, adminOnly, lms.issueManual);
+router.delete('/lms/courses/:id/enroll/:studentId/certificate', protect, adminOnly, lms.revokeCertificate);
 router.post('/lms/courses/:id/progress', protect, requireRole('student'), lms.setProgress);
 router.get('/lms/courses/:id/assignments', protect, lms.listAssignments);
 router.post('/lms/courses/:id/assignments', protect, teachRoles, lms.createAssignment);
@@ -356,6 +362,9 @@ router.get('/public/portfolio/:slug', syncLimiter, people.portfolio);
 router.get('/more/students', protect, adminOnly, people.students);
 router.post('/more/parent-link', smartLimiter, protect, adminOnly, people.makeParentLink);
 router.get('/more/profile', protect, people.myProfile);
+router.get('/more/profile/academics', protect, portfolio.academics);
+router.get('/more/profiles', protect, adminOnly, portfolio.profilesList);
+router.post('/more/profiles/:userId/block', protect, adminOnly, portfolio.profileBlock);
 router.post('/more/profile', smartLimiter, protect, people.saveProfile);
 router.get('/more/similar', protect, teachRoles, people.similarList);
 router.get('/more/similar/:id', protect, teachRoles, people.similar);

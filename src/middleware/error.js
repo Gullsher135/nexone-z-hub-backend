@@ -34,5 +34,5 @@ export function errorHandler(err, _req, res, _next) {
   }
 
   if (status >= 500) console.error(err);
-  res.status(status).json({ message, ...(['PASSWORD_CHANGE_REQUIRED', 'QUOTA_EXCEEDED'].includes(err.code) ? { code: err.code } : {}) });
+  res.status(status).json({ message, ...(['PASSWORD_CHANGE_REQUIRED', 'QUOTA_EXCEEDED', 'MANAGER_PENDING'].includes(err.code) ? { code: err.code } : {}) });
 }

@@ -292,6 +292,99 @@ test('backup keeps authors and no secrets; library is limited to what a person m
   assert.ok(au.j.items.some((i) => /To Delete/.test(i.summary)), 'permanent deletion is written to the audit log');
 });
 
+test('portfolio: facts from records, privacy switches, saved link, admin can turn a page off', { skip }, async () => {
+  const mkTok = async (u, key) => { tok[key] = (await call('POST', '/auth/login', { email: u.email, password: 'pass12345' }, null)).j.token; };
+  const stu = (await call('POST', '/users', { role: 'student', name: 'Folio Student', password: 'pass12345' })).j.user;
+  await mkTok(stu, 'folio');
+  const course = (await call('POST', '/lms/courses', { title: 'Folio Course (FC)', category: 'Web Development' })).j.course;
+  await call('PUT', `/lms/courses/${course._id}/curriculum`, { sections: [{ title: 'S', lessons: [{ title: 'L1', type: 'reading', content: 'x' }, { title: 'L2', type: 'reading', content: 'y' }] }] });
+  await call('PATCH', `/lms/courses/${course._id}`, { status: 'published' });
+  await call('POST', `/lms/courses/${course._id}/enroll`, { studentIds: [stu._id] });
+  const lessons = (await call('GET', `/lms/courses/${course._id}`)).j.course.sections[0].lessons;
+  for (const l of lessons) await call('POST', `/lms/courses/${course._id}/progress`, { lessonId: l._id }, 'folio');
+  const quiz = (await call('POST', `/lms/courses/${course._id}/quizzes`, { title: 'Folio quiz', questions: [{ type: 'mcq', text: 'q', options: ['a', 'b'], correctIndex: 1, points: 1 }] })).j.quiz;
+  await call('POST', `/lms/quizzes/${quiz._id}/attempt`, { responses: [{ question: quiz.questions[0]._id, choice: 1 }] }, 'folio');
+  const asg = (await call('POST', `/lms/courses/${course._id}/assignments`, { title: 'Folio task', maxPoints: 20 })).j.assignment;
+  await call('POST', `/lms/assignments/${asg._id}/submit`, { text: 'done' }, 'folio');
+  const sub = (await call('GET', `/lms/assignments/${asg._id}/submissions`)).j.items[0];
+  assert.equal((await call('PATCH', `/lms/submissions/${sub._id}/grade`, { grade: 15 })).s, 200);
+
+  // what the system knows (nothing is public yet)
+  const a = (await call('GET', '/more/profile/academics', undefined, 'folio')).j;
+  assert.equal(a.facts.courses[0].percent, 100);
+  assert.equal(a.facts.courses[0].completed, true);
+  assert.equal(a.facts.certificates.length, 1);
+  assert.equal(a.facts.quiz.percent, 100);
+  assert.equal(a.facts.assignments.percent, 75);
+  assert.equal(a.facts.attendance, null);
+  assert.ok(!/quiz|certificate/i.test(a.draft.bio), 'nothing ticked, so nothing is mentioned');
+  const d2 = (await call('GET', '/more/profile/academics?use=quiz,assignments', undefined, 'folio')).j;
+  assert.match(d2.draft.bio, /quiz average of 100%/);
+  assert.match(d2.aiFacts, /Assignment average: 75%/);
+  assert.ok(!/certificate/i.test(d2.draft.bio));
+
+  // save: links that are not web addresses are reported, the rest is kept
+  const saved = await call('POST', '/more/profile', { on: true, headline: 'Dev', bio: 'Hello', skills: ['js'], links: ['https://github.com/folio', 'javascript:alert(1)'], show: { courses: true, quiz: true, certificates: 'yes' }, indexable: false }, 'folio');
+  assert.equal(saved.s, 200);
+  assert.equal(saved.j.ignored, 1);
+  assert.deepEqual(saved.j.profile.links, ['https://github.com/folio']);
+  assert.equal(saved.j.profile.show.certificates, false, 'only a real true counts');
+  const mine = (await call('GET', '/more/profile', undefined, 'folio')).j.profile;
+  assert.equal(mine.slug, saved.j.profile.slug, 'the link can be shown again later');
+
+  // the public page: no login, only what was ticked
+  const pub = await call('GET', `/public/portfolio/${mine.slug}`, undefined, null);
+  assert.equal(pub.s, 200);
+  assert.deepEqual(Object.keys(pub.j.academics).sort(), ['courses', 'quiz']);
+  assert.equal(pub.j.academics.quiz.percent, 100);
+  assert.equal(pub.j.indexable, false);
+  assert.ok(!JSON.stringify(pub.j).includes('NZC-'), 'certificate codes stay private until ticked');
+  await call('POST', '/more/profile', { on: true, headline: 'Dev', bio: 'Hello', skills: [], links: [], show: { certificates: true, attendance: true } }, 'folio');
+  const pub2 = (await call('GET', `/public/portfolio/${mine.slug}`, undefined, null)).j;
+  assert.deepEqual(Object.keys(pub2.academics), ['certificates'], 'attendance is ticked but there are no classes, so it is left out');
+  assert.match(pub2.academics.certificates[0].code, /^NZ/);
+  await call('POST', '/more/profile', { on: true, headline: 'Dev', bio: 'Hello', skills: [], links: [], show: {} }, 'folio');
+  assert.deepEqual((await call('GET', `/public/portfolio/${mine.slug}`, undefined, null)).j.academics, {});
+
+  // admin: list, turn off, turn on
+  assert.equal((await call('GET', '/more/profiles', undefined, 'folio')).s, 403);
+  assert.equal((await call('POST', `/more/profiles/${stu._id}/block`, { blocked: true }, 'folio')).s, 403);
+  const list = (await call('GET', '/more/profiles?q=Folio')).j.rows;
+  assert.ok(list.some((r) => r.user.name === 'Folio Student' && r.on && !r.blocked));
+  assert.equal((await call('POST', `/more/profiles/${stu._id}/block`, { blocked: true, reason: 'Wrong claims' })).s, 200);
+  assert.equal((await call('GET', `/public/portfolio/${mine.slug}`, undefined, null)).s, 404, 'a turned-off page is gone for visitors');
+  const after = (await call('GET', '/more/profile', undefined, 'folio')).j.profile;
+  assert.equal(after.blocked, true);
+  assert.equal(after.blockedReason, 'Wrong claims');
+  const saveWhileBlocked = await call('POST', '/more/profile', { on: true, headline: 'Dev', bio: 'Hello', skills: [], links: [], show: {} }, 'folio');
+  assert.equal(saveWhileBlocked.j.profile.blocked, true, 'saving again does not lift the admin switch');
+  assert.equal((await call('GET', `/public/portfolio/${mine.slug}`, undefined, null)).s, 404);
+  assert.equal((await call('POST', `/more/profiles/${stu._id}/block`, { blocked: false })).s, 200);
+  assert.equal((await call('GET', `/public/portfolio/${mine.slug}`, undefined, null)).s, 200);
+  const au = (await call('GET', '/audit?action=profile.block')).j.items;
+  assert.ok(au.some((i) => /Folio Student/.test(i.summary)));
+  assert.equal((await call('POST', `/more/profiles/${(await call('POST', '/users', { role: 'student', name: 'No Profile', password: 'pass12345' })).j.user._id}/block`, { blocked: true })).s, 404);
+});
+
+test('lesson links: only web addresses are accepted (no javascript: links)', { skip }, async () => {
+  const course = (await call('POST', '/lms/courses', { title: 'Link safety' })).j.course;
+  const put = (url) => call('PUT', `/lms/courses/${course._id}/curriculum`, { sections: [{ title: 'S', lessons: [{ title: 'L', type: 'link', url }] }] });
+  assert.equal((await put('javascript:alert(1)')).s, 400);
+  assert.equal((await put('JAVASCRIPT:alert(1)')).s, 400);
+  assert.equal((await put('data:text/html,<script>1</script>')).s, 400);
+  assert.equal((await put('ftp://files.example.com/a')).s, 400);
+  assert.equal((await put('https://www.youtube.com/watch?v=abc')).s, 200);
+  assert.equal((await put('')).s, 200);
+});
+
+test('check-in message uses the same 12-hour clock as the app', { skip }, async () => {
+  const u = (await call('POST', '/users', { role: 'employee', name: 'Clock Person', joiningDate: '2026-01-01', password: 'pass12345' })).j.user;
+  tok.clock = (await call('POST', '/auth/login', { email: u.email, password: 'pass12345' }, null)).j.token;
+  const r = await call('POST', '/attendance/check-in', {}, 'clock');
+  assert.equal(r.s, 200);
+  assert.match(r.j.message, /^Checked in at \d{1,2}:\d{2} (am|pm)$/);
+});
+
 test('teardown', { skip }, async () => {
   await mongoose.connection.dropDatabase();
   await mongoose.disconnect();

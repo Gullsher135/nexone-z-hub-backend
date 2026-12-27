@@ -85,7 +85,7 @@ export const dashboard = asyncHandler(async (_req, res) => {
   const from7 = addDays(today, -6);
   const [records, leaves, last7, pendingLeaves, studentsTotal, batches, studentsPresent, recent] = await Promise.all([
     Attendance.find({ date: today, user: { $in: ids } }),
-    Leave.find({ status: 'approved', fromDate: { $lte: today }, toDate: { $gte: today }, user: { $in: ids } }),
+    Leave.find({ status: 'approved', part: { $nin: ['half', 'hours'] }, fromDate: { $lte: today }, toDate: { $gte: today }, user: { $in: ids } }),
     Attendance.aggregate([
       { $match: { date: { $gte: from7, $lte: today }, status: { $in: ['present', 'late'] } } },
       { $group: { _id: '$date', n: { $sum: 1 } } },
